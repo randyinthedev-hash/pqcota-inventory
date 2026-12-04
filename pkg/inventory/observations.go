@@ -86,15 +86,18 @@ func RenderObservation(o *history.Observation, sources []history.SourceResult, a
 		}
 		fmt.Fprintf(&b, "    #%d %s %s\n", a.ID, ts(a.At), what)
 		for _, s := range a.Sources {
-			key := ""
-			if s.KeyFingerprint != "" {
-				key = " key " + s.KeyFingerprint
+			// 같은 결과를 서명이 다른 사본으로 받았으면 꼴마다 한 줄이다.
+			for _, rc := range s.Receipts {
+				key := ""
+				if rc.KeyFingerprint != "" {
+					key = " key " + rc.KeyFingerprint
+				}
+				copies := ""
+				if rc.Copies > 1 {
+					copies = fmt.Sprintf(" (received %d times)", rc.Copies)
+				}
+				fmt.Fprintf(&b, "      %s %s · %s%s%s\n", short16(s.Hash), rc.Verification, rc.VerifyMode, key, copies)
 			}
-			copies := ""
-			if s.Copies > 1 {
-				copies = fmt.Sprintf(" (received %d times)", s.Copies)
-			}
-			fmt.Fprintf(&b, "      %s %s · %s%s%s\n", short16(s.Hash), s.Verification, s.VerifyMode, key, copies)
 		}
 	}
 	return b.String()

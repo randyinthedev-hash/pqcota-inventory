@@ -52,14 +52,34 @@ type SourceResult struct {
 	StoredAt    time.Time // 처음 저장한 시각(조회 때 채워진다)
 }
 
-// ReceivedSource — 한 적재 시도가 받은 원천 결과 하나와 그 시도에서의 검증 사실.
-type ReceivedSource struct {
-	SourceResult
-	Copies         int    // 그 시도의 묶음에 같은 결과가 몇 번 있었나(중복은 한 번으로 친다)
-	Signature      string // 그 시도가 받은 서명 값(원천 결과의 최초 수신본과 다를 수 있다)
+// Receipt — 한 적재 시도에서 원천 결과 하나를 받은 한 가지 꼴: 받은 서명과 그 검증 사실. 같은 내용이라도 서명이
+// 다르면(키 교체 중 옛 키와 새 키로 서명한 두 사본 등) 다른 Receipt다. 관측·정규화는 원천 결과 하나로 보지만, 시도
+// 기록은 서로 다른 서명과 검증 사실을 모두 남긴다.
+type Receipt struct {
+	Signature      string // 받은 서명 값(원천 결과의 최초 수신본과 다를 수 있다)
 	Verification   string // VerificationVerified | VerificationUnchecked
 	VerifyMode     string // VerifyMode*
 	KeyFingerprint string // 서명이 맞은 공개 키의 지문("sha256:" + 16진). 키 값은 저장하지 않는다
+	Copies         int    // 그 시도의 묶음에 이 꼴로 몇 번 있었나
+}
+
+func (r Receipt) key() string {
+	return r.Signature + "\x00" + r.Verification + "\x00" + r.VerifyMode + "\x00" + r.KeyFingerprint
+}
+
+// ReceivedSource — 한 적재 시도가 받은 원천 결과 하나와, 그것을 받은 꼴들(서명·검증 사실마다 하나).
+type ReceivedSource struct {
+	SourceResult
+	Receipts []Receipt // 서로 다른 서명·검증 사실. [NormalizeSources]가 정렬한다
+}
+
+// Copies — 그 시도의 묶음에 이 결과가 모두 몇 번 있었나.
+func (r ReceivedSource) Copies() int {
+	n := 0
+	for _, rc := range r.Receipts {
+		n += rc.Copies
+	}
+	return n
 }
 
 // ObservationInput — 원천 결과 묶음(중복 없이 정렬된 것)과 처리 조건.
@@ -133,22 +153,44 @@ func ObservationKey(sourcesKey, processingKey string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte("pqcota-observation/v1\n"+sourcesKey+"\x00"+processingKey)))
 }
 
-// NormalizeSources — 받은 결과들을 (hash_rule, hash)로 중복 없이 모으고 정렬한다. 같은 결과가 여러 번 있으면 처음
-// 것을 남기고 Copies를 센다. 정규화와 관측 키가 이 같은 목록을 쓴다.
+// NormalizeSources — 받은 결과들을 (hash_rule, hash)로 중복 없이 모으고 정렬한다. 정규화와 관측 키가 이 같은 목록을
+// 쓴다. 같은 결과가 여러 번 있으면 원천 결과는 처음 것(최초 수신본)을 남기되, **받은 꼴(Receipt)은 모두 모은다** —
+// 같은 서명·검증 사실이면 Copies를 더하고, 다르면 따로 둔다. Receipt는 정렬하므로 입력 순서와 무관하다.
+// duplicates = 같은 결과가 처음 것 뒤로 더 나온 수.
 func NormalizeSources(in []ReceivedSource) (out []ReceivedSource, duplicates int) {
 	at := map[string]int{}
 	for _, s := range in {
 		k := s.HashRule + "\x00" + s.Hash
-		if i, ok := at[k]; ok {
-			out[i].Copies++
+		i, ok := at[k]
+		if ok {
 			duplicates++
-			continue
+		} else {
+			at[k] = len(out)
+			i = len(out)
+			cp := s
+			cp.Receipts = nil
+			out = append(out, cp)
 		}
-		if s.Copies < 1 {
-			s.Copies = 1
+		for _, rc := range s.Receipts {
+			if rc.Copies < 1 {
+				rc.Copies = 1
+			}
+			merged := false
+			for j := range out[i].Receipts {
+				if out[i].Receipts[j].key() == rc.key() {
+					out[i].Receipts[j].Copies += rc.Copies
+					merged = true
+					break
+				}
+			}
+			if !merged {
+				out[i].Receipts = append(out[i].Receipts, rc)
+			}
 		}
-		at[k] = len(out)
-		out = append(out, s)
+	}
+	for i := range out {
+		rs := out[i].Receipts
+		sort.Slice(rs, func(a, b int) bool { return rs[a].key() < rs[b].key() })
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].HashRule != out[j].HashRule {

@@ -270,23 +270,21 @@ func (o IngestOptions) received(res *discoveryv1.CollectionResult, node, mode st
 			CollectorID: env.GetCollectorId(),
 			Result:      res,
 		},
-		Copies:       1,
-		Signature:    env.GetSignature(),
-		Verification: history.VerificationVerified,
-		VerifyMode:   mode,
 	}
 	if ts := env.GetCollectedAt(); ts != nil && ts.IsValid() && !ts.AsTime().IsZero() {
 		src.CollectedAt = ts.AsTime().UTC()
 	}
+	rc := history.Receipt{Signature: env.GetSignature(), Verification: history.VerificationVerified, VerifyMode: mode, Copies: 1}
 	if mode == history.VerifyModeNone {
-		src.Verification = history.VerificationUnchecked
+		rc.Verification = history.VerificationUnchecked
 	} else if o.MatchKey != nil {
 		if pub, ok := o.MatchKey(res); ok {
 			if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pub)); err == nil {
-				src.KeyFingerprint = history.KeyFingerprint(raw)
+				rc.KeyFingerprint = history.KeyFingerprint(raw)
 			}
 		}
 	}
+	src.Receipts = []history.Receipt{rc}
 	return src
 }
 

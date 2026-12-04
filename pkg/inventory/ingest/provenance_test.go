@@ -301,7 +301,7 @@ func TestProvenanceVerificationPerAttempt(t *testing.T) {
 		if len(atts) != 2 {
 			t.Fatalf("attempts: %+v", atts)
 		}
-		u, v := atts[0].Sources[0], atts[1].Sources[0]
+		u, v := atts[0].Sources[0].Receipts[0], atts[1].Sources[0].Receipts[0]
 		if u.Verification != history.VerificationUnchecked || u.VerifyMode != history.VerifyModeNone || u.KeyFingerprint != "" ||
 			u.Signature != first.GetEnvelope().GetSignature() {
 			t.Errorf("unchecked attempt: %+v", u)
@@ -345,8 +345,8 @@ func TestProvenanceDuplicatesAndOrder(t *testing.T) {
 		}
 		atts, _ := ledger(t, st).ObservationAttempts(first.Observations["n1"].Seq)
 		for _, s := range atts[0].Sources {
-			if s.Hash == hashOf(x) && s.Copies != 2 {
-				t.Errorf("copies %d, want 2", s.Copies)
+			if s.Hash == hashOf(x) && (s.Copies() != 2 || len(s.Receipts) != 1) {
+				t.Errorf("copies %d in %d receipts, want 2 in 1", s.Copies(), len(s.Receipts))
 			}
 		}
 	})
@@ -476,9 +476,9 @@ func TestProvenanceFailureLeavesNothingPostgres(t *testing.T) {
 	bad.Envelope.CollectorId = "bad\xff" // 유효한 UTF-8이 아니다 — protojson이 거부한다
 	in := history.ObservationInput{ProcessingKey: "p", Sources: []history.ReceivedSource{
 		{SourceResult: history.SourceResult{HashRule: history.ResultHashRule, Hash: strings.Repeat("a", 64), NodeID: "n1", Result: good},
-			Verification: history.VerificationUnchecked, VerifyMode: history.VerifyModeNone},
+			Receipts: []history.Receipt{{Verification: history.VerificationUnchecked, VerifyMode: history.VerifyModeNone, Copies: 1}}},
 		{SourceResult: history.SourceResult{HashRule: history.ResultHashRule, Hash: strings.Repeat("b", 64), NodeID: "n1", Result: bad},
-			Verification: history.VerificationUnchecked, VerifyMode: history.VerifyModeNone},
+			Receipts: []history.Receipt{{Verification: history.VerificationUnchecked, VerifyMode: history.VerifyModeNone, Copies: 1}}},
 	}}
 	snap := &history.Snapshot{ID: "s1", NodeID: "n1", RulesetVersion: "r"}
 	if _, err := st.AppendObservation(snap, in); err == nil {
@@ -506,4 +506,70 @@ func TestProvenanceLegacyRowsPostgres(t *testing.T) {
 	if err != nil || len(obs) != 1 || obs[0].ObservationKey != "" || obs[0].Sources != 0 || obs[0].SnapshotID != "old" {
 		t.Fatalf("legacy row: %+v %v", obs, err)
 	}
+}
+
+// 회귀(2차 검토 1): 키 교체 중 같은 내용을 옛 키와 새 키로 서명한 두 사본이 한 묶음에 있으면, 원천 결과·관측은 하나이고
+// observed_count도 늘지 않지만, 시도 기록에는 두 서명과 두 키 지문이 모두 남는다. 입력 순서를 뒤집어도 같다.
+func TestProvenanceTwoSignaturesInOneLoad(t *testing.T) {
+	eachStore(t, func(t *testing.T, st history.Store) {
+		pubOld, privOld, _ := sign.Generate()
+		pubNew, privNew, _ := sign.Generate()
+		base := pres("n1", "network-collector", t0, "10.0.0.2:443", 3)
+		oldCopy, newCopy := signed(t, privOld, base), signed(t, privNew, base)
+		keys := map[string][]string{"network-collector": {pubOld, pubNew}}
+		verified := func(o *ingest.IngestOptions) {
+			o.VerifyCollector = func(r *discoveryv1.CollectionResult) error { return sign.VerifyBound(keys, r) }
+			o.VerifyMode = history.VerifyModeCollectorBound
+			o.MatchKey = func(r *discoveryv1.CollectionResult) (string, bool) {
+				return sign.MatchingKey(keys["network-collector"], r)
+			}
+		}
+		fp := func(pub string) string {
+			raw, _ := base64.StdEncoding.DecodeString(pub)
+			return history.KeyFingerprint(raw)
+		}
+		l := ledger(t, st)
+		first := load(t, st, []*discoveryv1.CollectionResult{oldCopy, newCopy}, verified)
+		second := load(t, st, []*discoveryv1.CollectionResult{newCopy, oldCopy}, verified)
+		r1, r2 := first.Observations["n1"], second.Observations["n1"]
+		if r1.Reused || !r2.Reused || r1.Seq != r2.Seq || first.Duplicates != 1 || second.Duplicates != 1 {
+			t.Fatalf("observations: %+v %+v (duplicates %d %d)", r1, r2, first.Duplicates, second.Duplicates)
+		}
+		if obs, _ := l.Observations("n1"); len(obs) != 1 {
+			t.Fatalf("observations: %d, want 1", len(obs))
+		}
+		snap, _ := st.Latest("n1")
+		if len(snap.Edges) != 1 || snap.Edges[0].GetObservedCount() != 3 {
+			t.Errorf("edges %v — the two signed copies were counted twice", snap.Edges)
+		}
+		srcs, _ := l.ObservationSources(r1.Seq)
+		if len(srcs) != 1 {
+			t.Fatalf("source results: %d, want 1", len(srcs))
+		}
+		atts, _ := l.ObservationAttempts(r1.Seq)
+		if len(atts) != 2 {
+			t.Fatalf("attempts: %d", len(atts))
+		}
+		want := map[string]string{fp(pubOld): oldCopy.GetEnvelope().GetSignature(), fp(pubNew): newCopy.GetEnvelope().GetSignature()}
+		var orders [][]history.Receipt
+		for _, a := range atts {
+			if len(a.Sources) != 1 || len(a.Sources[0].Receipts) != 2 {
+				t.Fatalf("attempt %d: %+v", a.ID, a.Sources)
+			}
+			got := map[string]string{}
+			for _, rc := range a.Sources[0].Receipts {
+				if rc.Verification != history.VerificationVerified || rc.VerifyMode != history.VerifyModeCollectorBound || rc.Copies != 1 {
+					t.Errorf("receipt: %+v", rc)
+				}
+				got[rc.KeyFingerprint] = rc.Signature
+			}
+			if len(got) != 2 || got[fp(pubOld)] != want[fp(pubOld)] || got[fp(pubNew)] != want[fp(pubNew)] {
+				t.Errorf("attempt %d lost a signature or a key fingerprint: %v", a.ID, got)
+			}
+			orders = append(orders, a.Sources[0].Receipts)
+		}
+		if orders[0][0].KeyFingerprint != orders[1][0].KeyFingerprint {
+			t.Error("the receipts depend on the input order")
+		}
+	})
 }

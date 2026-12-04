@@ -130,19 +130,21 @@ CREATE TABLE IF NOT EXISTS pqcota_load_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_pqcota_attempt_node ON pqcota_load_attempts(org, node_id, id);
 CREATE INDEX IF NOT EXISTS idx_pqcota_attempt_obs  ON pqcota_load_attempts(org, observation_seq);
--- 시도가 받은 결과마다 한 행: 받은 서명, 검증 여부·방식, 맞은 공개 키의 지문. 키 값은 저장하지 않는다.
--- copies = 그 시도의 묶음에 같은 결과가 몇 번 들어 있었나(중복은 한 번으로 친다).
+-- 시도가 받은 결과마다, 받은 꼴마다 한 행: 받은 서명, 검증 여부·방식, 맞은 공개 키의 지문. 키 값은 저장하지 않는다.
+-- 같은 내용을 다른 서명으로 받았으면(키 교체 중 옛 키와 새 키 등) receipt_no가 다른 두 행이다. 관측·정규화는 원천
+-- 결과 하나로 본다. copies = 그 시도의 묶음에 그 꼴로 몇 번 있었나.
 CREATE TABLE IF NOT EXISTS pqcota_load_attempt_sources (
     org             TEXT NOT NULL,
     attempt_id      BIGINT NOT NULL,
     hash_rule       TEXT NOT NULL,
     result_hash     TEXT NOT NULL,
+    receipt_no      INT NOT NULL DEFAULT 0,
     copies          INT NOT NULL DEFAULT 1,
     signature       TEXT,
     verification    TEXT NOT NULL,
     verify_mode     TEXT NOT NULL,
     key_fingerprint TEXT,
-    PRIMARY KEY (org, attempt_id, hash_rule, result_hash)
+    PRIMARY KEY (org, attempt_id, hash_rule, result_hash, receipt_no)
 );
 CREATE INDEX IF NOT EXISTS idx_pqcota_attsrc_result ON pqcota_load_attempt_sources(org, hash_rule, result_hash);
 -- 보존 정리가 함께 지운 출처 행의 수.
@@ -159,6 +161,11 @@ ALTER TABLE pqcota_retention_events ADD COLUMN IF NOT EXISTS load_attempts  INT 
 type PgStore struct {
 	pool *pgxpool.Pool
 	org  org.ID
+
+	// 시험 전용(export_test.go): 관측 기록 경로에서 노드 잠금을 건너뛰고, 기존 관측을 찾아본 뒤 쓰기 시작하기 직전에 부른다. 잠금 없이도
+	// 유일 인덱스가 같은 관측 키의 두 번째 행을 막고 두 호출이 같은 관측을 돌려주는지 재기 위해서다.
+	testSkipLock      bool
+	testBeforeObserve func()
 }
 
 // NewPgStore — 조직을 대지 않고 연다. org.Default에 묶인다.

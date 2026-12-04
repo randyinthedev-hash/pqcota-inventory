@@ -25,20 +25,53 @@ func (p *PgStore) AppendObservation(s *Snapshot, in ObservationInput) (Observati
 	skey := SourcesKey(in.Sources)
 	okey := ObservationKey(skey, in.ProcessingKey)
 
+	ref, err := p.appendObservationTx(ctx, s, in, skey, okey)
+	if !errors.Is(err, errObservationExists) {
+		return ref, err
+	}
+	// 같은 관측 키의 관측이 그사이 생겼다(유일 인덱스 충돌). 노드 잠금이 있는 정상 경로에서는 생기지 않지만, 잠금이 빠진
+	// 경로에서도 두 호출이 같은 관측을 돌려주게 한다: 충돌한 트랜잭션은 이미 롤백됐다(스냅샷·원천 결과도 함께). 새
+	// 트랜잭션에서 그 관측을 찾아 reused 시도를 남긴다.
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return ObservationRef{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // 커밋한 뒤의 롤백은 아무 일도 하지 않는다
-	if err := p.lockNode(ctx, tx, s.NodeID); err != nil {
+	if !p.testSkipLock {
+		if err := p.lockNode(ctx, tx, s.NodeID); err != nil {
+			return ObservationRef{}, err
+		}
+	}
+	ref, ok, err := p.reuseTx(ctx, tx, s, in, okey)
+	if err != nil {
 		return ObservationRef{}, err
 	}
+	if !ok {
+		return ObservationRef{}, errors.New("an observation with the same key conflicted but cannot be found")
+	}
+	return ref, tx.Commit(ctx)
+}
 
+// appendObservationTx — 한 트랜잭션의 시도. 같은 관측 키가 유일 인덱스에 걸리면 롤백하고 errObservationExists다.
+func (p *PgStore) appendObservationTx(ctx context.Context, s *Snapshot, in ObservationInput, skey, okey string) (ObservationRef, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return ObservationRef{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // 커밋한 뒤의 롤백은 아무 일도 하지 않는다
+	if !p.testSkipLock {
+		if err := p.lockNode(ctx, tx, s.NodeID); err != nil {
+			return ObservationRef{}, err
+		}
+	}
 	if ref, ok, err := p.reuseTx(ctx, tx, s, in, okey); err != nil || ok {
 		if err != nil {
 			return ObservationRef{}, err
 		}
 		return ref, tx.Commit(ctx)
+	}
+	if p.testBeforeObserve != nil {
+		p.testBeforeObserve() // 시험: 두 호출이 모두 「기존 관측 없음」을 본 뒤에 쓰기 시작하게 한다
 	}
 
 	for _, src := range in.Sources {
@@ -127,16 +160,19 @@ func (p *PgStore) attemptTx(ctx context.Context, tx pgx.Tx, node string, seq int
 		p.org, node, seq, outcome).Scan(&id); err != nil {
 		return err
 	}
+	// 원천 결과마다, 받은 꼴(서명·검증 사실)마다 한 행이다. receipt_no는 [NormalizeSources]가 정렬한 순서다.
 	for _, src := range sources {
-		copies := src.Copies
-		if copies < 1 {
-			copies = 1
-		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO pqcota_load_attempt_sources(org,attempt_id,hash_rule,result_hash,copies,signature,verification,verify_mode,key_fingerprint)
-			 VALUES($1,$2,$3,$4,$5,NULLIF($6,''),$7,$8,NULLIF($9,''))`,
-			p.org, id, src.HashRule, src.Hash, copies, src.Signature, src.Verification, src.VerifyMode, src.KeyFingerprint); err != nil {
-			return err
+		for n, rc := range src.Receipts {
+			copies := rc.Copies
+			if copies < 1 {
+				copies = 1
+			}
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO pqcota_load_attempt_sources(org,attempt_id,hash_rule,result_hash,receipt_no,copies,signature,verification,verify_mode,key_fingerprint)
+				 VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,''),$8,$9,NULLIF($10,''))`,
+				p.org, id, src.HashRule, src.Hash, n, copies, rc.Signature, rc.Verification, rc.VerifyMode, rc.KeyFingerprint); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -222,7 +258,7 @@ func (p *PgStore) ObservationAttempts(seq int64) ([]LoadAttempt, error) {
 		SELECT a.id, a.node_id, a.observation_seq, a.attempted_at, a.outcome,
 		       s.hash_rule, s.result_hash, s.copies, coalesce(s.signature,''), s.verification, s.verify_mode, coalesce(s.key_fingerprint,'')
 		FROM pqcota_load_attempts a JOIN pqcota_load_attempt_sources s ON s.org=a.org AND s.attempt_id=a.id
-		WHERE a.org=$1 AND a.observation_seq=$2 ORDER BY a.id, s.hash_rule, s.result_hash`, p.org, seq)
+		WHERE a.org=$1 AND a.observation_seq=$2 ORDER BY a.id, s.hash_rule, s.result_hash, s.receipt_no`, p.org, seq)
 	if err != nil {
 		return nil, err
 	}
@@ -231,15 +267,23 @@ func (p *PgStore) ObservationAttempts(seq int64) ([]LoadAttempt, error) {
 	for rows.Next() {
 		var a LoadAttempt
 		var src ReceivedSource
+		var rc Receipt
 		if err := rows.Scan(&a.ID, &a.NodeID, &a.ObservationSeq, &a.At, &a.Outcome,
-			&src.HashRule, &src.Hash, &src.Copies, &src.Signature, &src.Verification, &src.VerifyMode, &src.KeyFingerprint); err != nil {
+			&src.HashRule, &src.Hash, &rc.Copies, &rc.Signature, &rc.Verification, &rc.VerifyMode, &rc.KeyFingerprint); err != nil {
 			return nil, err
 		}
 		if n := len(out); n > 0 && out[n-1].ID == a.ID {
-			out[n-1].Sources = append(out[n-1].Sources, src)
+			last := &out[n-1]
+			if m := len(last.Sources); m > 0 && last.Sources[m-1].HashRule == src.HashRule && last.Sources[m-1].Hash == src.Hash {
+				last.Sources[m-1].Receipts = append(last.Sources[m-1].Receipts, rc)
+				continue
+			}
+			src.Receipts = []Receipt{rc}
+			last.Sources = append(last.Sources, src)
 			continue
 		}
 		a.At = a.At.UTC()
+		src.Receipts = []Receipt{rc}
 		a.Sources = []ReceivedSource{src}
 		out = append(out, a)
 	}
