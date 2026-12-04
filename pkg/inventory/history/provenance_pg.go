@@ -1,0 +1,312 @@
+// SPDX-FileCopyrightText: 2026 Great Honor <randyinthedev@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+
+package history
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	discoveryv1 "github.com/randyinthedev-hash/pqcota-common/gen/pqcota/discovery/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+)
+
+// AppendObservation — ObservationRecorder(provenance.go의 규칙). 노드 잠금을 잡은 한 트랜잭션에서:
+// 같은 관측 키의 관측이 있으면 적재 시도(reused)만 더하고 그것을 돌려준다. 없으면 원천 결과(처음 보는 것만) →
+// 스냅샷(내용 지문으로 접기) → 관측 기록(출처 열) → 연결 → 적재 시도(created)를 쓴다. 어느 단계가 실패하면 아무것도
+// 남지 않는다.
+func (p *PgStore) AppendObservation(s *Snapshot, in ObservationInput) (ObservationRef, error) {
+	if err := checkInput(s, in); err != nil {
+		return ObservationRef{}, err
+	}
+	ctx := context.Background()
+	skey := SourcesKey(in.Sources)
+	okey := ObservationKey(skey, in.ProcessingKey)
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return ObservationRef{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // 커밋한 뒤의 롤백은 아무 일도 하지 않는다
+	if err := p.lockNode(ctx, tx, s.NodeID); err != nil {
+		return ObservationRef{}, err
+	}
+
+	if ref, ok, err := p.reuseTx(ctx, tx, s, in, okey); err != nil || ok {
+		if err != nil {
+			return ObservationRef{}, err
+		}
+		return ref, tx.Commit(ctx)
+	}
+
+	for _, src := range in.Sources {
+		rj, err := protojson.Marshal(src.Result)
+		if err != nil {
+			return ObservationRef{}, err
+		}
+		var at *time.Time
+		if !src.CollectedAt.IsZero() {
+			t := src.CollectedAt
+			at = &t
+		}
+		// 처음 받은 것만 쓴다 — 같은 해시를 다시 받아도 최초 수신본을 바꾸지 않는다.
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO pqcota_source_results(org,hash_rule,result_hash,node_id,collector_id,collected_at,result,first_stored_at)
+			 VALUES($1,$2,$3,$4,NULLIF($5,''),$6,$7,clock_timestamp()) ON CONFLICT (org,hash_rule,result_hash) DO NOTHING`,
+			p.org, src.HashRule, src.Hash, src.NodeID, src.CollectorID, at, rj); err != nil {
+			return ObservationRef{}, err
+		}
+	}
+	if err := p.snapshotTx(ctx, tx, s); err != nil {
+		return ObservationRef{}, err
+	}
+	var reprocessOf *int64
+	var first int64
+	err = tx.QueryRow(ctx,
+		`SELECT seq FROM pqcota_observations WHERE org=$1 AND node_id=$2 AND sources_key=$3 AND processing_key<>$4 ORDER BY seq LIMIT 1`,
+		p.org, s.NodeID, skey, in.ProcessingKey).Scan(&first)
+	switch {
+	case err == nil:
+		reprocessOf = &first
+	case !errors.Is(err, pgx.ErrNoRows):
+		return ObservationRef{}, err
+	}
+	seq, err := p.observeTx(ctx, tx, s.NodeID, s.ID, s.RulesetVersion,
+		&obsProvenance{observationKey: okey, processingKey: in.ProcessingKey, sourcesKey: skey, reprocessOf: reprocessOf})
+	if err != nil {
+		return ObservationRef{}, err
+	}
+	for _, src := range in.Sources {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO pqcota_observation_sources(org,observation_seq,hash_rule,result_hash) VALUES($1,$2,$3,$4)`,
+			p.org, seq, src.HashRule, src.Hash); err != nil {
+			return ObservationRef{}, err
+		}
+	}
+	if err := p.attemptTx(ctx, tx, s.NodeID, seq, OutcomeCreated, in.Sources); err != nil {
+		return ObservationRef{}, err
+	}
+	return ObservationRef{Seq: seq, ObservationKey: okey}, tx.Commit(ctx)
+}
+
+// reuseTx — 같은 관측 키의 관측이 있으면 적재 시도(reused)를 더하고, s를 그 관측의 스냅샷으로 채운다.
+func (p *PgStore) reuseTx(ctx context.Context, tx pgx.Tx, s *Snapshot, in ObservationInput, okey string) (ObservationRef, bool, error) {
+	var seq int64
+	var snapID string
+	err := tx.QueryRow(ctx,
+		`SELECT seq, snapshot_id FROM pqcota_observations WHERE org=$1 AND node_id=$2 AND observation_key=$3`,
+		p.org, s.NodeID, okey).Scan(&seq, &snapID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ObservationRef{}, false, nil
+	}
+	if err != nil {
+		return ObservationRef{}, false, err
+	}
+	if err := p.attemptTx(ctx, tx, s.NodeID, seq, OutcomeReused, in.Sources); err != nil {
+		return ObservationRef{}, false, err
+	}
+	snap, err := scanSnapshot(tx.QueryRow(ctx,
+		`SELECT `+snapCols+` FROM pqcota_snapshots WHERE org=$1 AND node_id=$2 AND id=$3 ORDER BY seq DESC LIMIT 1`,
+		p.org, s.NodeID, snapID))
+	if err != nil {
+		return ObservationRef{}, false, err
+	}
+	if snap != nil {
+		*s = *snap
+	}
+	s.Created = false
+	return ObservationRef{Seq: seq, Reused: true, ObservationKey: okey}, true, nil
+}
+
+func (p *PgStore) attemptTx(ctx context.Context, tx pgx.Tx, node string, seq int64, outcome string, sources []ReceivedSource) error {
+	var id int64
+	if err := tx.QueryRow(ctx,
+		`INSERT INTO pqcota_load_attempts(org,node_id,observation_seq,attempted_at,outcome) VALUES($1,$2,$3,clock_timestamp(),$4) RETURNING id`,
+		p.org, node, seq, outcome).Scan(&id); err != nil {
+		return err
+	}
+	for _, src := range sources {
+		copies := src.Copies
+		if copies < 1 {
+			copies = 1
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO pqcota_load_attempt_sources(org,attempt_id,hash_rule,result_hash,copies,signature,verification,verify_mode,key_fingerprint)
+			 VALUES($1,$2,$3,$4,$5,NULLIF($6,''),$7,$8,NULLIF($9,''))`,
+			p.org, id, src.HashRule, src.Hash, copies, src.Signature, src.Verification, src.VerifyMode, src.KeyFingerprint); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Observations — ObservationLedger. 출처 없이 쓴 옛 행도 함께 낸다(출처 열이 빈 채로).
+func (p *PgStore) Observations(nodeID string) ([]Observation, error) {
+	return p.observationsWhere(`o.node_id=$2`, nodeID)
+}
+
+func (p *PgStore) Observation(seq int64) (*Observation, error) {
+	out, err := p.observationsWhere(`o.seq=$2`, seq)
+	if err != nil || len(out) == 0 {
+		return nil, err
+	}
+	return &out[0], nil
+}
+
+func (p *PgStore) observationsWhere(cond string, arg any) ([]Observation, error) {
+	rows, err := p.pool.Query(context.Background(), `
+		SELECT o.seq, o.node_id, o.snapshot_id, o.ruleset_ver, o.observed_at,
+		       coalesce(o.observation_key,''), coalesce(o.processing_key,''), coalesce(o.reprocess_of,0),
+		       (SELECT count(*) FROM pqcota_observation_sources l WHERE l.org=o.org AND l.observation_seq=o.seq),
+		       (SELECT min(r.collected_at) FROM pqcota_observation_sources l JOIN pqcota_source_results r
+		          ON r.org=l.org AND r.hash_rule=l.hash_rule AND r.result_hash=l.result_hash WHERE l.org=o.org AND l.observation_seq=o.seq),
+		       (SELECT max(r.collected_at) FROM pqcota_observation_sources l JOIN pqcota_source_results r
+		          ON r.org=l.org AND r.hash_rule=l.hash_rule AND r.result_hash=l.result_hash WHERE l.org=o.org AND l.observation_seq=o.seq),
+		       (SELECT count(*) FROM pqcota_load_attempts a WHERE a.org=o.org AND a.observation_seq=o.seq)
+		FROM pqcota_observations o WHERE o.org=$1 AND `+cond+` ORDER BY o.seq`, p.org, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Observation
+	for rows.Next() {
+		var o Observation
+		var lo, hi *time.Time
+		if err := rows.Scan(&o.Seq, &o.NodeID, &o.SnapshotID, &o.RulesetVersion, &o.LoadedAt,
+			&o.ObservationKey, &o.ProcessingKey, &o.ReprocessOf, &o.Sources, &lo, &hi, &o.Attempts); err != nil {
+			return nil, err
+		}
+		if lo != nil {
+			o.CollectedMin = lo.UTC()
+		}
+		if hi != nil {
+			o.CollectedMax = hi.UTC()
+		}
+		o.LoadedAt = o.LoadedAt.UTC()
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+func (p *PgStore) ObservationSources(seq int64) ([]SourceResult, error) {
+	rows, err := p.pool.Query(context.Background(), `
+		SELECT r.hash_rule, r.result_hash, r.node_id, coalesce(r.collector_id,''), r.collected_at, r.first_stored_at
+		FROM pqcota_observation_sources l JOIN pqcota_source_results r
+		  ON r.org=l.org AND r.hash_rule=l.hash_rule AND r.result_hash=l.result_hash
+		WHERE l.org=$1 AND l.observation_seq=$2 ORDER BY r.hash_rule, r.result_hash`, p.org, seq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SourceResult
+	for rows.Next() {
+		var s SourceResult
+		var at *time.Time
+		if err := rows.Scan(&s.HashRule, &s.Hash, &s.NodeID, &s.CollectorID, &at, &s.StoredAt); err != nil {
+			return nil, err
+		}
+		if at != nil {
+			s.CollectedAt = at.UTC()
+		}
+		s.StoredAt = s.StoredAt.UTC()
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (p *PgStore) ObservationAttempts(seq int64) ([]LoadAttempt, error) {
+	ctx := context.Background()
+	rows, err := p.pool.Query(ctx, `
+		SELECT a.id, a.node_id, a.observation_seq, a.attempted_at, a.outcome,
+		       s.hash_rule, s.result_hash, s.copies, coalesce(s.signature,''), s.verification, s.verify_mode, coalesce(s.key_fingerprint,'')
+		FROM pqcota_load_attempts a JOIN pqcota_load_attempt_sources s ON s.org=a.org AND s.attempt_id=a.id
+		WHERE a.org=$1 AND a.observation_seq=$2 ORDER BY a.id, s.hash_rule, s.result_hash`, p.org, seq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LoadAttempt
+	for rows.Next() {
+		var a LoadAttempt
+		var src ReceivedSource
+		if err := rows.Scan(&a.ID, &a.NodeID, &a.ObservationSeq, &a.At, &a.Outcome,
+			&src.HashRule, &src.Hash, &src.Copies, &src.Signature, &src.Verification, &src.VerifyMode, &src.KeyFingerprint); err != nil {
+			return nil, err
+		}
+		if n := len(out); n > 0 && out[n-1].ID == a.ID {
+			out[n-1].Sources = append(out[n-1].Sources, src)
+			continue
+		}
+		a.At = a.At.UTC()
+		a.Sources = []ReceivedSource{src}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (p *PgStore) SourceResult(hashRule, hash string) (*SourceResult, error) {
+	var s SourceResult
+	var at *time.Time
+	var rj []byte
+	err := p.pool.QueryRow(context.Background(), `
+		SELECT hash_rule, result_hash, node_id, coalesce(collector_id,''), collected_at, first_stored_at, result
+		FROM pqcota_source_results WHERE org=$1 AND hash_rule=$2 AND result_hash=$3`, p.org, hashRule, hash).
+		Scan(&s.HashRule, &s.Hash, &s.NodeID, &s.CollectorID, &at, &s.StoredAt, &rj)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if at != nil {
+		s.CollectedAt = at.UTC()
+	}
+	s.StoredAt = s.StoredAt.UTC()
+	s.Result = &discoveryv1.CollectionResult{}
+	if err := protojson.Unmarshal(rj, s.Result); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+// pruneLedgerTx — 보존 정리가 지우는 관측(seqs)의 출처를 함께 정리한다([MemStore.pruneLedgerLocked]와 같은 규칙).
+// apply가 거짓이면 세기만 한다. 원천 결과는 지울 관측·시도를 빼고 어디에서도 참조하지 않는 것만 센다·지운다.
+func (p *PgStore) pruneLedgerTx(ctx context.Context, tx pgx.Tx, seqs []int64, apply bool) (sources, links, attempts int, err error) {
+	if len(seqs) == 0 {
+		return 0, 0, 0, nil
+	}
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pqcota_observation_sources WHERE org=$1 AND observation_seq = ANY($2)`,
+		p.org, seqs).Scan(&links); err != nil {
+		return
+	}
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pqcota_load_attempts WHERE org=$1 AND observation_seq = ANY($2)`,
+		p.org, seqs).Scan(&attempts); err != nil {
+		return
+	}
+	const orphan = `FROM pqcota_source_results r WHERE r.org=$1
+		AND NOT EXISTS (SELECT 1 FROM pqcota_observation_sources l WHERE l.org=r.org AND l.hash_rule=r.hash_rule
+		                AND l.result_hash=r.result_hash AND NOT (l.observation_seq = ANY($2)))
+		AND NOT EXISTS (SELECT 1 FROM pqcota_load_attempt_sources s JOIN pqcota_load_attempts a ON a.org=s.org AND a.id=s.attempt_id
+		                WHERE s.org=r.org AND s.hash_rule=r.hash_rule AND s.result_hash=r.result_hash AND NOT (a.observation_seq = ANY($2)))`
+	if err = tx.QueryRow(ctx, `SELECT count(*) `+orphan, p.org, seqs).Scan(&sources); err != nil {
+		return
+	}
+	if !apply {
+		return
+	}
+	for _, q := range []string{
+		`DELETE ` + orphan,
+		`DELETE FROM pqcota_load_attempt_sources s USING pqcota_load_attempts a
+		 WHERE s.org=a.org AND s.attempt_id=a.id AND a.org=$1 AND a.observation_seq = ANY($2)`,
+		`DELETE FROM pqcota_load_attempts WHERE org=$1 AND observation_seq = ANY($2)`,
+		`DELETE FROM pqcota_observation_sources WHERE org=$1 AND observation_seq = ANY($2)`,
+		`UPDATE pqcota_observations SET reprocess_of=NULL WHERE org=$1 AND reprocess_of = ANY($2)`,
+	} {
+		if _, err = tx.Exec(ctx, q, p.org, seqs); err != nil {
+			return
+		}
+	}
+	return
+}

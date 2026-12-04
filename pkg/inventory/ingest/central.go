@@ -5,6 +5,7 @@ package ingest
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -32,9 +33,15 @@ type IngestReport struct {
 	// 아니라 물어보지 못했다는 것이다. 이 둘을 한 숫자로 합치면 "검증했고 통과했다"와
 	// "검증할 키가 없었다"가 같은 모양이 된다(§2.6).
 	Unverified int
-	Nodes      []string           // 저장된 노드
-	Notes      []string           // off-scope/거부 사유
-	Conflicts  []IdentityConflict // node_id↔지문 중복/충돌(사용자 입력 검증, §1.4)
+	// Reused — 같은 원천 결과 묶음을 같은 처리 조건으로 다시 적재해, 새 관측 없이 기존 관측을 돌려준 노드 수(v0.21.0).
+	Reused int
+	// Duplicates — 한 노드의 묶음 안에서 같은 결과(같은 해시)가 다시 나와 한 번으로 친 수.
+	Duplicates int
+	// Observations — 노드별로 만든(또는 돌려준) 관측. 저장소가 출처를 기록하지 않으면 비어 있다.
+	Observations map[string]history.ObservationRef
+	Nodes        []string           // 저장된 노드
+	Notes        []string           // off-scope/거부 사유
+	Conflicts    []IdentityConflict // node_id↔지문 중복/충돌(사용자 입력 검증, §1.4)
 }
 
 // RejectionStore — 받지 않은 사실을 남기는 곳. [history.Store]에 메서드를 더하지 않고 **별도
@@ -69,6 +76,13 @@ type IngestOptions struct {
 	// 「검증하지 않고 받음」(Unverified)이 없다. 앱 선언도 갈라지기 전에 이 검증을 지난다 — 기존 목록
 	// 모드에서는 앱 선언이 서명을 보지 않는다(지금과 같다). 다른 키로 다시 시도하지 않는다.
 	VerifyCollector func(*discoveryv1.CollectionResult) error
+
+	// VerifyMode — 검증 방식의 이름(history.VerifyMode*). 적재 시도별 검증 사실에 남긴다. 비어 있으면 검증기에서
+	// 짐작한다(VerifyCollector → collector-bound, VerifySig → key-list, 둘 다 없으면 none).
+	VerifyMode string
+	// MatchKey — 결과의 서명이 맞은 공개 키(base64). 적재 시도별 검증 사실에 그 키의 **지문만** 남긴다(키 값은
+	// 저장하지 않는다). nil이거나 찾지 못하면 지문 없이 남긴다.
+	MatchKey func(*discoveryv1.CollectionResult) (string, bool)
 
 	// Rejections — 받지 않은 사실을 남길 곳. nil이면 [IngestReport]에만 남고 프로세스와 함께
 	// 사라진다(v0.1.x와 같은 동작).
@@ -161,8 +175,19 @@ func IngestWith(results []*discoveryv1.CollectionResult, o IngestOptions) (*Inge
 		o.record(rep, nil, c.Key, history.RejectIdentity,
 			c.Kind+": "+c.Key+" ↔ "+strings.Join(c.Members, ", "))
 	}
-	byNode := map[string][]*discoveryv1.CollectionResult{}
+	byNode := map[string][]history.ReceivedSource{}
 	var order []string
+	mode := o.VerifyMode
+	if mode == "" {
+		switch {
+		case o.VerifyCollector != nil:
+			mode = history.VerifyModeCollectorBound
+		case verifySig != nil:
+			mode = history.VerifyModeKeyList
+		default:
+			mode = history.VerifyModeNone
+		}
+	}
 
 	for _, res := range results {
 		node := res.GetEnvelope().GetTargetNodeId()
@@ -199,25 +224,70 @@ func IngestWith(results []*discoveryv1.CollectionResult, o IngestOptions) (*Inge
 		if _, ok := byNode[node]; !ok {
 			order = append(order, node)
 		}
-		byNode[node] = append(byNode[node], res)
+		byNode[node] = append(byNode[node], o.received(res, node, mode))
 		rep.Accepted++
 	}
 
 	// 노드별로 정규화 → append-only 히스토리 적재(§2.4⑥). 결정론: 같은 입력·규칙 → 같은 finding id.
+	// 노드의 묶음은 중복 없는 집합이다(같은 결과 파일이 두 번 있어도 한 번). 그 같은 목록으로 정규화하고 관측 키를 만든다.
 	for _, node := range order {
 		snapID := snapshotPrefix + ":" + node
-		snap, err := normalize.Normalize(byNode[node], snapID, node, rulesetVersion, store, assetPolicy)
+		sources, dups := history.NormalizeSources(byNode[node])
+		rep.Duplicates += dups
+		snap, ref, err := normalize.NormalizeObserved(snapID, node, rulesetVersion, store, assetPolicy,
+			history.ObservationInput{Sources: sources})
 		if err != nil {
 			return rep, err
 		}
 		rep.Snapshots++
 		rep.ExcludedByScope += snap.ExcludedByScope
-		if snap.Created { // 내용이 직전과 같으면 스냅샷은 새로 안 생기고 관측 기록만 남는다
+		if ref.Seq != 0 {
+			if rep.Observations == nil {
+				rep.Observations = map[string]history.ObservationRef{}
+			}
+			rep.Observations[node] = ref
+		}
+		switch {
+		case ref.Reused: // 같은 묶음·같은 조건 — 새 관측 없이 기존 관측을 돌려줬다
+			rep.Reused++
+		case snap.Created: // 내용이 직전과 같으면 스냅샷은 새로 안 생기고 관측 기록만 남는다
 			rep.Changed++
 		}
 		rep.Nodes = append(rep.Nodes, node)
 	}
 	return rep, nil
+}
+
+// received — 받은 결과 하나를 원천 결과로. 해시는 sign.Canonical(서명 필드만 뺀 수집기의 주장 전부)의 SHA-256이고,
+// 거절 기록과 같은 값이다. 검증 사실(받은 서명, 검증 여부·방식, 맞은 키의 지문)은 이 적재 시도의 것이다.
+func (o IngestOptions) received(res *discoveryv1.CollectionResult, node, mode string) history.ReceivedSource {
+	env := res.GetEnvelope()
+	src := history.ReceivedSource{
+		SourceResult: history.SourceResult{
+			HashRule:    history.ResultHashRule,
+			Hash:        fmt.Sprintf("%x", sha256.Sum256(sign.Canonical(res))),
+			NodeID:      node,
+			CollectorID: env.GetCollectorId(),
+			Result:      res,
+		},
+		Copies:       1,
+		Signature:    env.GetSignature(),
+		Verification: history.VerificationVerified,
+		VerifyMode:   mode,
+	}
+	if ts := env.GetCollectedAt(); ts != nil && ts.IsValid() && !ts.AsTime().IsZero() {
+		src.CollectedAt = ts.AsTime().UTC()
+	}
+	if mode == history.VerifyModeNone {
+		src.Verification = history.VerificationUnchecked
+	} else if o.MatchKey != nil {
+		if pub, ok := o.MatchKey(res); ok {
+			if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pub)); err == nil {
+				src.KeyFingerprint = history.KeyFingerprint(raw)
+			}
+		}
+	}
+	return src
 }
 
 // splitAttributionDeclarations — 앱 선언을 관측 결과에서 갈라낸다.
@@ -290,7 +360,14 @@ func IngestCBOM(raw []byte, targetNodeID string, verifySig func([]byte) bool, sn
 	}
 	res := cbomResult(raw, env, spec)
 	snapID := snapshotPrefix + ":" + targetNodeID
-	if _, err := normalize.Normalize([]*discoveryv1.CollectionResult{res}, snapID, targetNodeID, rulesetVersion, store, nil); err != nil {
+	// 원천 결과는 감싼 결과다. 봉투가 결정적이라(수집기 ID·수집 시각 없음) 같은 CBOM은 같은 해시다.
+	mode := history.VerifyModeNone
+	if verifySig != nil {
+		mode = history.VerifyModeKeyList
+	}
+	src := IngestOptions{}.received(res, targetNodeID, mode)
+	if _, _, err := normalize.NormalizeObserved(snapID, targetNodeID, rulesetVersion, store, nil,
+		history.ObservationInput{Sources: []history.ReceivedSource{src}}); err != nil {
 		return disp, err
 	}
 	return Accepted, nil

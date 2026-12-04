@@ -82,6 +82,73 @@ CREATE INDEX IF NOT EXISTS idx_pqcota_snap_org ON pqcota_snapshots(org, node_id,
 CREATE INDEX IF NOT EXISTS idx_pqcota_snap_ref ON pqcota_snapshots(org, node_id, ruleset_ver, content_hash_v1);
 CREATE INDEX IF NOT EXISTS idx_pqcota_obs_org  ON pqcota_observations(org, node_id, seq);
 CREATE INDEX IF NOT EXISTS idx_pqcota_ret_org  ON pqcota_retention_events(org, node_id, seq);
+
+-- 원천 결과와 관측의 연결(v0.21.0, pqcota#9). 표와 열은 더하기만 한다. 기존 관측 행은 출처 열이 NULL로 남고
+-- 소급하지 않는다(어느 결과로 만든 관측인지 그때 적지 않았다).
+--
+-- 원천 결과: 적재된 결과 하나에 한 행, 같은 결과는 한 번만. 식별자는 (hash_rule, result_hash)다 —
+-- result_hash = sha256(sign.Canonical(result)), hash_rule은 그 정준화 규칙의 판. result는 최초 수신본이고
+-- 같은 해시를 다시 받아도 바꾸지 않는다. 서명 검증 사실은 여기 두지 않는다(적재 시도마다 다르다).
+CREATE TABLE IF NOT EXISTS pqcota_source_results (
+    org             TEXT NOT NULL,
+    hash_rule       TEXT NOT NULL,
+    result_hash     TEXT NOT NULL,
+    node_id         TEXT NOT NULL,
+    collector_id    TEXT,           -- CBOM 적재처럼 적히지 않은 결과는 NULL
+    collected_at    TIMESTAMPTZ,    -- 원래 관측 시각(봉투). 적히지 않았으면 NULL
+    result          JSONB NOT NULL,
+    first_stored_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (org, hash_rule, result_hash)
+);
+-- 관측 기록의 출처 열. observation_key = 원천 결과 묶음(sources_key)과 처리 조건(processing_key)의 요약.
+-- reprocess_of = 같은 원천 결과 묶음을 다른 처리 조건으로 다시 처리한 관측이면, 그 묶음의 가장 이른 관측.
+ALTER TABLE pqcota_observations ADD COLUMN IF NOT EXISTS observation_key TEXT;
+ALTER TABLE pqcota_observations ADD COLUMN IF NOT EXISTS processing_key  TEXT;
+ALTER TABLE pqcota_observations ADD COLUMN IF NOT EXISTS sources_key     TEXT;
+ALTER TABLE pqcota_observations ADD COLUMN IF NOT EXISTS reprocess_of    BIGINT;
+-- 같은 묶음·같은 처리 조건의 관측은 하나다(재적재의 멱등성). 노드 잠금이 같은 노드의 적재를 한 줄로 세우지만,
+-- 잠금이 빠진 경로가 생겨도 중복 관측이 생기지 않게 한다. 옛 행(NULL)은 이 제약 밖이다.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pqcota_obs_key ON pqcota_observations(org, node_id, observation_key) WHERE observation_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pqcota_obs_sources ON pqcota_observations(org, node_id, sources_key) WHERE sources_key IS NOT NULL;
+-- 관측 하나 ↔ 원천 결과 여러 건.
+CREATE TABLE IF NOT EXISTS pqcota_observation_sources (
+    org             TEXT NOT NULL,
+    observation_seq BIGINT NOT NULL,
+    hash_rule       TEXT NOT NULL,
+    result_hash     TEXT NOT NULL,
+    PRIMARY KEY (org, observation_seq, hash_rule, result_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_pqcota_obssrc_result ON pqcota_observation_sources(org, hash_rule, result_hash);
+-- 적재 시도: 새 관측을 만들었는지(created), 기존 관측을 돌려줬는지(reused). 관측과 따로 남는다.
+CREATE TABLE IF NOT EXISTS pqcota_load_attempts (
+    id              BIGSERIAL PRIMARY KEY,
+    org             TEXT NOT NULL,
+    node_id         TEXT NOT NULL,
+    observation_seq BIGINT NOT NULL,
+    attempted_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    outcome         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pqcota_attempt_node ON pqcota_load_attempts(org, node_id, id);
+CREATE INDEX IF NOT EXISTS idx_pqcota_attempt_obs  ON pqcota_load_attempts(org, observation_seq);
+-- 시도가 받은 결과마다 한 행: 받은 서명, 검증 여부·방식, 맞은 공개 키의 지문. 키 값은 저장하지 않는다.
+-- copies = 그 시도의 묶음에 같은 결과가 몇 번 들어 있었나(중복은 한 번으로 친다).
+CREATE TABLE IF NOT EXISTS pqcota_load_attempt_sources (
+    org             TEXT NOT NULL,
+    attempt_id      BIGINT NOT NULL,
+    hash_rule       TEXT NOT NULL,
+    result_hash     TEXT NOT NULL,
+    copies          INT NOT NULL DEFAULT 1,
+    signature       TEXT,
+    verification    TEXT NOT NULL,
+    verify_mode     TEXT NOT NULL,
+    key_fingerprint TEXT,
+    PRIMARY KEY (org, attempt_id, hash_rule, result_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_pqcota_attsrc_result ON pqcota_load_attempt_sources(org, hash_rule, result_hash);
+-- 보존 정리가 함께 지운 출처 행의 수.
+ALTER TABLE pqcota_retention_events ADD COLUMN IF NOT EXISTS source_results INT NOT NULL DEFAULT 0;
+ALTER TABLE pqcota_retention_events ADD COLUMN IF NOT EXISTS source_links   INT NOT NULL DEFAULT 0;
+ALTER TABLE pqcota_retention_events ADD COLUMN IF NOT EXISTS load_attempts  INT NOT NULL DEFAULT 0;
 `
 
 // PgStore — Postgres append-only 히스토리(§2.4⑥ 영속화, §1.2 원본 불변).
@@ -145,6 +212,31 @@ func (p *PgStore) Org() org.ID { return p.org }
 func (p *PgStore) Close() { p.pool.Close() }
 
 func (p *PgStore) Append(s *Snapshot) error {
+	ctx := context.Background()
+	// 노드마다 잠근다. 정리(Prune)가 「현재가 아니다」라고 보고 지우는 스냅샷을 이 적재가 동시에 다시
+	// 쓰면, 관측 기록이 사라진 스냅샷을 가리키게 된다. 둘 다 같은 잠금 안에서 읽고 쓴다.
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // 커밋한 뒤의 롤백은 아무 일도 하지 않는다
+	if err := p.lockNode(ctx, tx, s.NodeID); err != nil {
+		return err
+	}
+	if err := p.snapshotTx(ctx, tx, s); err != nil {
+		return err
+	}
+	if _, err := p.observeTx(ctx, tx, s.NodeID, s.ID, s.RulesetVersion, nil); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// snapshotTx — 노드 잠금을 잡은 트랜잭션 안에서 스냅샷을 쓴다. 실질 내용이 이력의 어느 스냅샷과 같으면
+// 새로 만들지 않고 그것을 가리킨다(s.ID·Seq·CreatedAt을 그 값으로, Created=false). 중간에 변했다 되돌아온
+// 경우(A → B → A)도 그 최신 동일본을 가리킨다. 지금 상태는 관측 기록이 정한다([PgStore.Latest]).
+// [PgStore.Append]와 [PgStore.AppendObservation]이 같은 규칙을 쓴다.
+func (p *PgStore) snapshotTx(ctx context.Context, tx pgx.Tx, s *Snapshot) error {
 	fj, err := marshalFindings(s.Findings)
 	if err != nil {
 		return err
@@ -159,24 +251,9 @@ func (p *PgStore) Append(s *Snapshot) error {
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
 	hash := ContentHash(s)
 	hashV1 := ContentHashV1(s)
 
-	// 노드마다 잠근다. 정리(Prune)가 「현재가 아니다」라고 보고 지우는 스냅샷을 이 적재가 동시에 다시
-	// 쓰면, 관측 기록이 사라진 스냅샷을 가리키게 된다. 둘 다 같은 잠금 안에서 읽고 쓴다.
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // 커밋한 뒤의 롤백은 아무 일도 하지 않는다
-	if err := p.lockNode(ctx, tx, s.NodeID); err != nil {
-		return err
-	}
-
-	// 실질 내용이 이력의 어느 스냅샷과 같으면 스냅샷을 새로 만들지 않는다 — 관측 기록만 남긴다.
-	// 중간에 변했다 되돌아온 경우(A → B → A)도 그 최신 동일본을 가리킨다. 지금 상태는 관측 기록이
-	// 정한다([PgStore.Latest]).
 	var prevID string
 	var prevSeq int64
 	var prevAt time.Time
@@ -187,10 +264,7 @@ func (p *PgStore) Append(s *Snapshot) error {
 	switch {
 	case err == nil:
 		s.ID, s.Seq, s.CreatedAt, s.Created = prevID, prevSeq, prevAt, false
-		if err := p.observe(ctx, tx, s.NodeID, prevID, s.RulesetVersion); err != nil {
-			return err
-		}
-		return tx.Commit(ctx)
+		return nil
 	case !errors.Is(err, pgx.ErrNoRows):
 		return err
 	}
@@ -203,10 +277,7 @@ func (p *PgStore) Append(s *Snapshot) error {
 		return err
 	}
 	s.Created = true
-	if err := p.observe(ctx, tx, s.NodeID, s.ID, s.RulesetVersion); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 // pgq — 풀과 트랜잭션이 함께 갖는 조회. 같은 질의를 잠금 안팎에서 쓴다.
@@ -223,14 +294,28 @@ func (p *PgStore) lockNode(ctx context.Context, tx pgx.Tx, nodeID string) error 
 	return err
 }
 
-// observe — 관측 기록 한 행. 시각은 잠금을 잡은 뒤의 실제 시각(clock_timestamp)이다. 트랜잭션 시작
+// observeTx — 관측 기록 한 행을 쓰고 seq를 돌려준다. prov가 있으면 출처 열(관측 키 등)도 쓴다. 시각은 잠금을 잡은 뒤의 실제 시각(clock_timestamp)이다. 트랜잭션 시작
 // 시각(now())을 쓰면, 잠금을 늦게 잡은 적재의 시각이 먼저 끝난 적재보다 앞서 [PgStore.currentSeq]의
 // 시각 비교가 뒤집힌다. 스냅샷의 created_at도 같은 까닭으로 clock_timestamp다.
-func (p *PgStore) observe(ctx context.Context, q pgq, nodeID, snapID, ruleset string) error {
-	_, err := q.Exec(ctx,
-		`INSERT INTO pqcota_observations(org,node_id,snapshot_id,ruleset_ver,observed_at) VALUES($1,$2,$3,$4,clock_timestamp())`,
-		p.org, nodeID, snapID, ruleset)
-	return err
+func (p *PgStore) observeTx(ctx context.Context, q pgq, nodeID, snapID, ruleset string, prov *obsProvenance) (int64, error) {
+	var seq int64
+	if prov == nil {
+		err := q.QueryRow(ctx,
+			`INSERT INTO pqcota_observations(org,node_id,snapshot_id,ruleset_ver,observed_at) VALUES($1,$2,$3,$4,clock_timestamp()) RETURNING seq`,
+			p.org, nodeID, snapID, ruleset).Scan(&seq)
+		return seq, err
+	}
+	// 관측 키가 이미 있으면(유일 인덱스) 행을 만들지 않는다 — 노드 잠금이 같은 노드의 적재를 한 줄로 세우므로
+	// 보통은 여기 오지 않는다. 잠금이 빠진 경로가 생겨도 중복 관측이 생기지 않게 하는 마지막 장치다.
+	err := q.QueryRow(ctx,
+		`INSERT INTO pqcota_observations(org,node_id,snapshot_id,ruleset_ver,observed_at,observation_key,processing_key,sources_key,reprocess_of)
+		 VALUES($1,$2,$3,$4,clock_timestamp(),$5,$6,$7,$8)
+		 ON CONFLICT (org,node_id,observation_key) WHERE observation_key IS NOT NULL DO NOTHING RETURNING seq`,
+		p.org, nodeID, snapID, ruleset, prov.observationKey, prov.processingKey, prov.sourcesKey, prov.reprocessOf).Scan(&seq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, errObservationExists
+	}
+	return seq, err
 }
 
 // currentPick — 노드의 현재 스냅샷의 seq를 `pick`으로 내는 WITH 절($1 = org, $2 = node). [Store.Latest]의 약속:

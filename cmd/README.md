@@ -88,6 +88,8 @@ pqcota-ingest -verify-keys <results-dir>
 > **If `PQCOTA_DSN` is given but the store cannot be opened, it stops.** v0.1.x fell back to in-memory and carried on,
 > and then the screen printed success while the data vanished with the process. Giving a DSN is a request for persistence.
 
+**Loading the same results again does not make a new observation** (from v0.21.0). Every load stores each node's results as **source results**: their SHA-256 over the signed content (`pqcota-result-canonical/v1`; the signature itself is not part of it), the collector, the time in the result (`collected_at`) and the first copy received. A node's results in one load are one observation; the same result appearing twice in the folder counts once. When the same set of results is loaded again under the same ruleset and asset scope, the existing observation is returned: the summary says `reused: N node(s)`, nothing new is stored, and the node's current snapshot does not move. Every load attempt is still recorded, with what was checked for each result: the signature received, whether and how it was verified, and the fingerprint of the key that matched (never the key). Loading the same results under another ruleset or asset scope makes a new observation marked as a reprocessing of the first. `pqcota-inventory -observations` and `-observation` show them.
+
 The result of an unregistered node is refused and not stored; a **refusal entry** (node, collector, reason, content hash) is kept, in the database if one is configured.
 
 > **How the current implementation builds a node's latest snapshot.** For each node that appears in one load, it makes the
@@ -326,6 +328,7 @@ It prints the discovered assets (OpenSSL, JCA) and the grade of each observed co
 ```
 pqcota-inventory [-history <node>] [-snapshot <id>] [-diff <past-id>,<latest-id>]
 pqcota-inventory -topology <out.dot | ->
+pqcota-inventory -observations <node> | -observation <seq>
 pqcota-inventory -init-schema
 ```
 
@@ -336,8 +339,12 @@ Run with no arguments it prints **the latest snapshot of every node + a grade ta
 | `-history <node>` | lists that node's snapshots **oldest first**: seq, load time, ruleset, findings and edges counts, gaps |
 | `-snapshot <id>` | **detail of a single snapshot**: the asset table + that snapshot's **observed edges** (the cumulative view prints only totals, so they unfold only here) |
 | `-diff <past-id>,<latest-id>` | the **changes** between two snapshots: `added`, `removed`, `changed` |
+| `-observations <node>` | lists that node's **observations**: load time, snapshot, source results and their `collected_at` range, load attempts (below) |
+| `-observation <seq>` | one observation: its **source results** and every **load attempt** with each result's signature check (key fingerprints only) |
 | `-topology <out.dot \| ->` | writes the **observed topology** as DOT: every node's current snapshot, one line per stored record (below) |
 | `-init-schema` | creates the inventory tables and exits. It takes no other option ([setting up the database](#setting-up-the-database)) |
+
+**`-observations` and `-observation` show where each observation came from** (from v0.21.0). The list gives, per observation, the load time (`loaded`, when it was loaded, not when it was observed), the snapshot, the number of source results, the range of their `collected_at` times (`collected`), the number of load attempts, and whether it reprocesses an earlier observation. One observation shows its source results (collector, `collected_at`, hash rule and hash) and every load attempt with, for each result, its signature check and key fingerprint. Observations loaded before v0.21.0 have no source record and say so.
 
 The query does not create tables. If they are missing it points to `-init-schema` and stops with status 1, and it runs with an account that can only read.
 
@@ -397,6 +404,8 @@ pqcota-prune [-older-than 90d] [-keep-last N] [-apply]
 | `-older-than <duration>` | truncates change points older than this (e.g. `90d`, `720h`) |
 | `-keep-last <N>` | keeps each node's most recent N change points |
 | `-apply` | actually deletes. **Without it only the plan is shown** (dry-run by default) |
+
+**Pruning also removes the sources of the observations it deletes** (from v0.21.0): their links to source results, their load attempts, and any source result that nothing else refers to. A kept observation that was marked as reprocessing a deleted one loses that mark. Reloading the same results is only recognized while their observation is kept: after pruning, loading the results of a deleted observation again makes a new observation.
 
 If you give both axes, the decision is **conservative** (only when both allow discarding). With no policy at all, it refuses.
 

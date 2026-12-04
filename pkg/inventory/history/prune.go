@@ -76,6 +76,8 @@ type NodePrune struct {
 	Snapshots    int
 	Observations int
 	UpTo         time.Time // 이 시각 이전을 잘랐다
+	// 함께 정리한 출처(v0.21.0): 어디에서도 참조하지 않게 된 원천 결과, 지운 관측의 연결과 적재 시도.
+	SourceResults, SourceLinks, LoadAttempts int
 }
 
 // PruneReport — 절단 계획(dry-run) 또는 결과.
@@ -101,6 +103,8 @@ type RetentionEvent struct {
 	Observations int
 	Policy       string
 	ExecutedAt   time.Time
+	// 함께 정리한 출처 행의 수(v0.21.0). 그 전의 기록은 0이다.
+	SourceResults, SourceLinks, LoadAttempts int
 }
 
 // Pruner — 보존 정책 집행. **조회용 Store와 분리한다** — 읽기 도구가 파괴적 동작을 겸하면
@@ -172,6 +176,7 @@ func (m *MemStore) Prune(p Policy, apply bool) (*PruneReport, error) {
 			dead[v.ID] = true
 			np.Observations += m.obs[node][v.ID].count()
 		}
+		np.SourceResults, np.SourceLinks, np.LoadAttempts = m.pruneLedgerLocked(node, dead, apply)
 		if apply {
 			var kept []*Snapshot
 			for _, s := range m.byNode[node] {
@@ -186,6 +191,7 @@ func (m *MemStore) Prune(p Policy, apply bool) (*PruneReport, error) {
 			m.events = append(m.events, RetentionEvent{
 				NodeID: node, PrunedUpTo: np.UpTo, Snapshots: np.Snapshots,
 				Observations: np.Observations, Policy: p.String(), ExecutedAt: now,
+				SourceResults: np.SourceResults, SourceLinks: np.SourceLinks, LoadAttempts: np.LoadAttempts,
 			})
 		}
 		rep.Nodes = append(rep.Nodes, np)

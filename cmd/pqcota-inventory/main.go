@@ -43,18 +43,20 @@ func main() {
 	histNode := flag.String("history", "", "list a node's snapshot history (append-only measurement log)")
 	snapID := flag.String("snapshot", "", "detail for one snapshot — assets and observed edges")
 	diffPair := flag.String("diff", "", `changes between two snapshots — "older-id,newer-id" (first=older, second=newer; observations only, not a verdict)`)
+	obsNode := flag.String("observations", "", "list a node's observations with their load time, source results and original observation times")
+	obsSeq := flag.Int64("observation", 0, "one observation: its source results and each load attempt with its signature check (key fingerprints only)")
 	topology := flag.String("topology", "", `write the observed topology as DOT to this path ("-" = standard output): one line per stored record, each node's current snapshot`)
 	initSchema := flag.Bool("init-schema", false, "create every inventory table (history, metadata, source evidence) in one transaction and exit; run it as the schema owner, and again after each upgrade")
 	flag.Parse()
 
 	if *initSchema {
-		if *histNode != "" || *snapID != "" || *diffPair != "" || *topology != "" || flag.NArg() > 0 {
-			fmt.Fprintln(os.Stderr, "-init-schema only creates the schema; it does not take -history, -snapshot, -diff, -topology or arguments")
+		if *histNode != "" || *snapID != "" || *diffPair != "" || *topology != "" || *obsNode != "" || *obsSeq != 0 || flag.NArg() > 0 {
+			fmt.Fprintln(os.Stderr, "-init-schema only creates the schema; it does not take -history, -snapshot, -diff, -topology, -observations, -observation or arguments")
 			os.Exit(2)
 		}
 	}
-	if *topology != "" && (*histNode != "" || *snapID != "" || *diffPair != "" || flag.NArg() > 0) {
-		fmt.Fprintln(os.Stderr, "-topology draws every node's current snapshot; it does not take -history, -snapshot, -diff or arguments")
+	if picked := countSet(*histNode != "", *snapID != "", *diffPair != "", *topology != "", *obsNode != "", *obsSeq != 0); picked > 1 || (picked == 1 && flag.NArg() > 0) {
+		fmt.Fprintln(os.Stderr, "use one of -history, -snapshot, -diff, -topology, -observations, -observation at a time, without arguments")
 		os.Exit(2)
 	}
 
@@ -77,6 +79,15 @@ func main() {
 
 	if *topology != "" {
 		os.Exit(writeTopology(hist, dsn, *topology, os.Stdout, os.Stderr))
+	}
+	if *obsNode != "" || *obsSeq != 0 {
+		out, err := observations(hist, *obsNode, *obsSeq)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Print(out)
+		return
 	}
 
 	out, err := run(hist, dsn, *histNode, *snapID, *diffPair)
@@ -231,4 +242,46 @@ func topologyTo(store history.Store, eps inventory.EndpointLister, path string, 
 	}
 	fmt.Fprintf(stdout, "%s → %s\n", line, path)
 	return 0
+}
+
+// countSet — 참인 것의 수.
+func countSet(bs ...bool) int {
+	n := 0
+	for _, b := range bs {
+		if b {
+			n++
+		}
+	}
+	return n
+}
+
+// observations — -observations <node>, -observation <seq>(관측과 그 출처, v0.21.0).
+func observations(store history.Store, node string, seq int64) (string, error) {
+	led, ok := store.(history.ObservationLedger)
+	if !ok {
+		return "", fmt.Errorf("this store does not keep observation sources")
+	}
+	if node != "" {
+		obs, err := led.Observations(node)
+		if err != nil {
+			return "", fmt.Errorf("reading observations: %w", err)
+		}
+		return inventory.RenderObservations(node, obs), nil
+	}
+	o, err := led.Observation(seq)
+	if err != nil {
+		return "", fmt.Errorf("reading observation %d: %w", seq, err)
+	}
+	if o == nil {
+		return "", fmt.Errorf("no observation %d", seq)
+	}
+	srcs, err := led.ObservationSources(seq)
+	if err != nil {
+		return "", fmt.Errorf("reading source results: %w", err)
+	}
+	atts, err := led.ObservationAttempts(seq)
+	if err != nil {
+		return "", fmt.Errorf("reading load attempts: %w", err)
+	}
+	return inventory.RenderObservation(o, srcs, atts), nil
 }

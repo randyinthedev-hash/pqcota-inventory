@@ -17,11 +17,14 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
+	commonv1 "github.com/randyinthedev-hash/pqcota-common/gen/pqcota/common/v1"
 	discoveryv1 "github.com/randyinthedev-hash/pqcota-common/gen/pqcota/discovery/v1"
 	inventoryv1 "github.com/randyinthedev-hash/pqcota-common/gen/pqcota/inventory/v1"
 	"github.com/randyinthedev-hash/pqcota-inventory/pkg/inventory"
 	"github.com/randyinthedev-hash/pqcota-inventory/pkg/inventory/history"
+	"github.com/randyinthedev-hash/pqcota-inventory/pkg/inventory/ingest"
 	"github.com/randyinthedev-hash/pqcota-inventory/pkg/inventory/pgschema/pgschematest"
 )
 
@@ -124,15 +127,15 @@ func TestQueryOnEmptyDatabaseThenInit(t *testing.T) {
 		t.Fatalf("-init-schema: exit %d, stderr %q", code, errOut)
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if last := lines[len(lines)-1]; last != "schema ready: 11 created, 0 already present" {
+	if last := lines[len(lines)-1]; last != "schema ready: 15 created, 0 already present" {
 		t.Fatalf("success line: %q", out)
 	}
-	if n := tables(); n != 11 {
+	if n := tables(); n != 15 {
 		t.Fatalf("tables after init: %d", n)
 	}
 
 	code, out, errOut = runInventory(t, scoped, "-init-schema")
-	if code != 0 || !strings.HasSuffix(strings.TrimSpace(out), "schema ready: 0 created, 11 already present") {
+	if code != 0 || !strings.HasSuffix(strings.TrimSpace(out), "schema ready: 0 created, 15 already present") {
 		t.Fatalf("second -init-schema: exit %d, %q %q", code, out, errOut)
 	}
 
@@ -277,5 +280,83 @@ func TestTopologyPostgres(t *testing.T) {
 	}
 	if strings.Contains(out, "×6") {
 		t.Error("the two records' counts were added up")
+	}
+}
+
+// -observations·-observation(v0.21.0): 관측 목록과 관측 하나의 출처·적재 시도. 다른 조회 옵션과 함께 쓰면 종료 2.
+func TestObservationsRefuseOtherArguments(t *testing.T) {
+	unreachable := "postgres://nobody@127.0.0.1:1/none?connect_timeout=1"
+	for name, args := range map[string][]string{
+		"-observations with -history": {"-observations", "n1", "-history", "n1"},
+		"-observation with -topology": {"-observation", "3", "-topology", "-"},
+		"-observations with argument": {"-observations", "n1", "extra"},
+		"-init-schema":                {"-init-schema", "-observation", "3"},
+	} {
+		if code, _, errOut := runInventory(t, unreachable, args...); code != 2 {
+			t.Errorf("%s: exit %d (%q)", name, code, errOut)
+		}
+	}
+}
+
+func TestObservationsPostgres(t *testing.T) {
+	dsn := os.Getenv("PQCOTA_TEST_DSN")
+	if dsn == "" {
+		t.Skip("PQCOTA_TEST_DSN is not set — skipping the Postgres integration test")
+	}
+	ctx := context.Background()
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	schema := "pqcota_obscmd_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE") })
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	scoped := dsn + sep + "search_path=" + schema
+	if code, _, errOut := runInventory(t, scoped, "-init-schema"); code != 0 {
+		t.Fatalf("-init-schema: %d %q", code, errOut)
+	}
+	st, err := history.NewPgStoreIn(ctx, scoped, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	res := &discoveryv1.CollectionResult{
+		Envelope: &commonv1.Envelope{CollectorId: "network-collector", TargetNodeId: "n1", CollectedAt: timestamppb.New(at)},
+		ObservedEdges: []*discoveryv1.ObservedEdge{{SrcNodeId: "n1", DstAddr: "10.0.0.2:443", Port: 443,
+			Role: discoveryv1.EdgeRole_EDGE_ROLE_CLIENT, Protocol: discoveryv1.NetworkProtocol_NETWORK_PROTOCOL_TLS, ObservedCount: 1}},
+	}
+	var seq int64
+	for i := 0; i < 2; i++ {
+		rep, err := ingest.IngestWith([]*discoveryv1.CollectionResult{res}, ingest.IngestOptions{
+			SnapshotPrefix: "obs" + strconv.Itoa(i), RulesetVersion: "pqcota-enrich/v4", Store: st})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seq = rep.Observations["n1"].Seq
+	}
+	code, out, errOut := runInventory(t, scoped, "-observations", "n1")
+	if code != 0 || !strings.Contains(out, "observations of n1 (1)") || !strings.Contains(out, "2026-12-01T09:00:00Z") {
+		t.Fatalf("-observations: exit %d, %q %q", code, out, errOut)
+	}
+	code, out, errOut = runInventory(t, scoped, "-observation", strconv.FormatInt(seq, 10))
+	for _, want := range []string{"source results (1)", "network-collector", "pqcota-result-canonical/v1", "load attempts (2)",
+		"created this observation", "returned this observation", "unchecked · none", "(load time, not observation time)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("-observation: missing %q in\n%s", want, out)
+		}
+	}
+	if code != 0 {
+		t.Fatalf("-observation: exit %d %q", code, errOut)
+	}
+	if code, _, errOut := runInventory(t, scoped, "-observation", "999999"); code != 1 || !strings.Contains(errOut, "no observation 999999") {
+		t.Errorf("missing observation: exit %d %q", code, errOut)
 	}
 }

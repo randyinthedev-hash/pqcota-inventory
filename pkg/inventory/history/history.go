@@ -101,6 +101,7 @@ type MemStore struct {
 	events []RetentionEvent               // 절단 기록(보존 정책 집행 흔적)
 	rej    memRejections                  // 거절 기록(받지 않은 사실)
 	attr   memAttributions                // 사람이 선언한 앱(스냅샷 타임라인 밖)
+	ledger memLedger                      // 관측의 출처(원천 결과·연결·적재 시도, provenance.go)
 }
 
 // NewMemStore — 조직을 대지 않고 연다. org.Default에 묶인다(시그니처를 바꾸지 않는다 —
@@ -133,7 +134,12 @@ func newMem(o org.ID) *MemStore {
 func (m *MemStore) Append(s *Snapshot) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := time.Now().UTC()
+	m.appendLocked(s, time.Now().UTC())
+	return nil
+}
+
+// appendLocked — [MemStore.Append]의 본체(잠금을 잡은 채). [MemStore.AppendObservation]도 같은 규칙으로 쓴다.
+func (m *MemStore) appendLocked(s *Snapshot, now time.Time) {
 
 	// 실질 내용이 이력의 어느 스냅샷과 같으면 스냅샷을 새로 만들지 않는다 — 관측 사실만 기록한다.
 	// PgStore와 같은 규칙이다: 이력 전체에서 같은 규칙 판·같은 v1 지문의 가장 최근 행을 다시 쓴다
@@ -143,7 +149,7 @@ func (m *MemStore) Append(s *Snapshot) error {
 	if prev := m.sameContentLocked(s); prev != nil {
 		s.ID, s.Seq, s.CreatedAt, s.Created = prev.ID, prev.Seq, prev.CreatedAt, false
 		m.observeLocked(s.NodeID, prev.ID, now)
-		return nil
+		return
 	}
 
 	m.seq++
@@ -156,7 +162,6 @@ func (m *MemStore) Append(s *Snapshot) error {
 	m.hashV1[s.ID] = ContentHashV1(s)
 	m.byNode[s.NodeID] = append(m.byNode[s.NodeID], s)
 	m.observeLocked(s.NodeID, s.ID, now)
-	return nil
 }
 
 // sameContentLocked — 같은 노드·같은 규칙 판·같은 v1 지문의 가장 최근 스냅샷. 없으면 nil.

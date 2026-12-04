@@ -151,6 +151,8 @@ func main() {
 		Master: master, VerifySig: verifySig, VerifyCollector: verifyCollector, SnapshotPrefix: prefix,
 		RulesetVersion: normalize.RulesetVersion, Store: store, AssetPolicy: assetPolicy,
 		RequireSignature: requireSig,
+		// 적재 시도별 검증 사실(방식과 맞은 키의 지문)을 남긴다. 키 값은 저장하지 않는다.
+		VerifyMode: keys.mode(), MatchKey: keys.matchKey(),
 	}
 	// 거절 기록은 남길 수 있을 때만 남긴다 — 인메모리 저장소도 같은 규칙을 만족하므로
 	// 데모에서도 같은 경로를 탄다(실제에 없는 경로를 타지 않게).
@@ -191,7 +193,14 @@ func main() {
 	// 스냅샷은 실질 내용이 바뀐 노드에만 새로 생긴다 — 나머지는 관측 기록만 남아
 	// "봤다"는 사실은 보존하되 같은 상태를 중복 저장하지 않는다.
 	fmt.Printf("\ningest result: accepted %d · unregistered/no-anchor %d · signature-rejected %d → %d nodes observed (changed %d · identical %d)\n",
-		rep.Accepted, rep.OffScope, rep.Rejected, rep.Snapshots, rep.Changed, rep.Snapshots-rep.Changed)
+		rep.Accepted, rep.OffScope, rep.Rejected, rep.Snapshots, rep.Changed, rep.Snapshots-rep.Changed-rep.Reused)
+	if rep.Reused > 0 {
+		// 같은 원천 결과 묶음을 같은 처리 조건으로 다시 적재했다 — 새 관측을 만들지 않았고, 현재 스냅샷도 그대로다.
+		fmt.Printf("reused: %d node(s) — the same results were loaded again under the same conditions; the existing observation was returned (no new observation)\n", rep.Reused)
+	}
+	if rep.Duplicates > 0 {
+		fmt.Printf("duplicates: %d result(s) appeared more than once for a node and were counted once\n", rep.Duplicates)
+	}
 	if rep.Unverified > 0 {
 		// 확인하지 못한 것을 통과와 같은 자리에 두지 않는다 — 서명거부와도 다르다(§2.6).
 		fmt.Printf("unverified signatures: %d — this does not mean they are wrong, it means **they were never checked**.\n", rep.Unverified)

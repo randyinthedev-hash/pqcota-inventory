@@ -12,6 +12,7 @@ import (
 
 	discoveryv1 "github.com/randyinthedev-hash/pqcota-common/gen/pqcota/discovery/v1"
 	"github.com/randyinthedev-hash/pqcota-common/pkg/kernel/sign"
+	"github.com/randyinthedev-hash/pqcota-inventory/pkg/inventory/history"
 	"github.com/randyinthedev-hash/pqcota-inventory/pkg/inventory/ingest"
 )
 
@@ -76,6 +77,37 @@ func (k verifyKeys) verifier() func(*discoveryv1.CollectionResult) error {
 		}
 	case k.bound != nil:
 		return func(r *discoveryv1.CollectionResult) error { return sign.VerifyBound(k.bound, r) }
+	}
+	return nil
+}
+
+// mode — 적재 시도별 검증 사실에 남길 검증 방식.
+func (k verifyKeys) mode() string {
+	switch {
+	case k.nodes != nil:
+		return history.VerifyModeNodeBound
+	case k.bound != nil:
+		return history.VerifyModeCollectorBound
+	case len(k.legacy) > 0:
+		return history.VerifyModeKeyList
+	}
+	return history.VerifyModeNone
+}
+
+// matchKey — 결과의 서명이 맞은 공개 키(base64). 적재기는 그 지문만 남긴다.
+func (k verifyKeys) matchKey() func(*discoveryv1.CollectionResult) (string, bool) {
+	switch {
+	case k.nodes != nil:
+		return func(r *discoveryv1.CollectionResult) (string, bool) {
+			e, ok := k.nodes.Match(r)
+			return e.Key, ok
+		}
+	case k.bound != nil:
+		return func(r *discoveryv1.CollectionResult) (string, bool) {
+			return sign.MatchingKey(k.bound[r.GetEnvelope().GetCollectorId()], r)
+		}
+	case len(k.legacy) > 0:
+		return func(r *discoveryv1.CollectionResult) (string, bool) { return sign.MatchingKey(k.legacy, r) }
 	}
 	return nil
 }

@@ -25,9 +25,11 @@ import (
 // 인벤토리 단계가 맡는 표 열하나. 스키마 SQL에서 뽑은 것이 이것과 같아야 한다 — 표가 늘면 이 목록과
 // 릴리스 노트(「-init-schema를 다시 돌려라」)를 함께 고친다.
 var inventoryTables = []string{
-	"pqcota_edge_attribution", "pqcota_endpoint", "pqcota_observations", "pqcota_profile",
+	"pqcota_edge_attribution", "pqcota_endpoint", "pqcota_load_attempt_sources", "pqcota_load_attempts",
+	"pqcota_observation_sources", "pqcota_observations", "pqcota_profile",
 	"pqcota_rejections", "pqcota_retention_events", "pqcota_snapshots",
 	"pqcota_source_inputs", "pqcota_source_interpretations", "pqcota_source_maps", "pqcota_source_receipts",
+	"pqcota_source_results",
 }
 
 func parts() []pgschema.Part {
@@ -157,7 +159,7 @@ func TestInitCreatesAllThenIsIdempotent(t *testing.T) {
 		t.Fatalf("tables: %v", got)
 	}
 	lines := strings.Split(strings.TrimSpace(pgschema.FormatReport(rep)), "\n")
-	if last := lines[len(lines)-1]; last != "schema ready: 11 created, 0 already present" {
+	if last := lines[len(lines)-1]; last != "schema ready: 15 created, 0 already present" {
 		t.Fatalf("success line: %q", last)
 	}
 	rep, err = pgschema.Init(ctx, p, parts()...)

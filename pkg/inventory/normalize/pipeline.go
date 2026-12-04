@@ -5,6 +5,7 @@ package normalize
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"sort"
 	"strings"
@@ -58,6 +59,63 @@ const RulesetVersion = "pqcota-enrich/v4"
 
 func Normalize(results []*discoveryv1.CollectionResult, snapshotID, nodeID, rulesetVersion string,
 	store history.Store, policy *scope.AssetPolicy) (*history.Snapshot, error) {
+	snap, err := build(results, snapshotID, nodeID, rulesetVersion, policy)
+	if err != nil {
+		return nil, err
+	}
+	if store != nil {
+		if err := store.Append(snap); err != nil { // append-only(§1.2)
+			return nil, err
+		}
+	}
+	return snap, nil
+}
+
+// NormalizeObserved — [Normalize]와 같은 스냅샷을 만들되, 원천 결과와 함께 관측을 기록한다(v0.21.0, pqcota#9).
+// in.Sources는 [history.NormalizeSources]로 중복 없이 정렬한 묶음이고, **그 같은 결과들**로 정규화한다 — 같은 결과
+// 파일이 두 번 들어와도 정규화 결과와 관측 키가 같다. in.ProcessingKey는 여기서 규칙 판과 자산 스코프 정책으로
+// 채운다. 저장소가 [history.ObservationRecorder]가 아니면 출처 없이 [history.Store.Append]로 쓴다.
+func NormalizeObserved(snapshotID, nodeID, rulesetVersion string, store history.Store, policy *scope.AssetPolicy,
+	in history.ObservationInput) (*history.Snapshot, history.ObservationRef, error) {
+	results := make([]*discoveryv1.CollectionResult, 0, len(in.Sources))
+	for _, src := range in.Sources {
+		results = append(results, src.Result)
+	}
+	snap, err := build(results, snapshotID, nodeID, rulesetVersion, policy)
+	if err != nil {
+		return nil, history.ObservationRef{}, err
+	}
+	in.ProcessingKey = ProcessingKey(rulesetVersion, policy)
+	if rec, ok := store.(history.ObservationRecorder); ok {
+		ref, err := rec.AppendObservation(snap, in)
+		return snap, ref, err
+	}
+	if store != nil {
+		if err := store.Append(snap); err != nil {
+			return nil, history.ObservationRef{}, err
+		}
+	}
+	return snap, history.ObservationRef{}, nil
+}
+
+// ProcessingKey — 정규화 결과를 바꾸는 입력(처리 조건)의 요약: 규칙 판과 자산 스코프 정책. 정책은 판정에 쓰는 칸만
+// 순서대로 넣는다(Note는 판정에 영향이 없어 뺀다). 정책이 없거나 규칙이 없으면 「none」이다.
+func ProcessingKey(rulesetVersion string, policy *scope.AssetPolicy) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "pqcota-processing/v1\nruleset=%s\n", rulesetVersion)
+	if policy == nil || len(policy.Rules) == 0 {
+		h.Write([]byte("assetpolicy=none\n"))
+	} else {
+		for _, r := range policy.Rules {
+			fmt.Fprintf(h, "rule exclude=%t runtime=%q lib=%q app=%q\n", r.Exclude, r.Runtime, r.Lib, r.AppKey)
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// build — 결과들로 스냅샷을 만든다(저장하지 않는다).
+func build(results []*discoveryv1.CollectionResult, snapshotID, nodeID, rulesetVersion string,
+	policy *scope.AssetPolicy) (*history.Snapshot, error) {
 	// **입력 순서에 기대지 않는다.** 결과 파일이 디렉터리에서 어떤 순서로 오든 같은 스냅샷이
 	// 나와야 다른 자리(다운스트림)에서 같은 결과로 같은 지문을 낼 수 있다. 시각이 첫 키라
 	// 「뒤의 것 = 가장 최근」이 수집기를 가리지 않고 선다.
@@ -130,7 +188,7 @@ func Normalize(results []*discoveryv1.CollectionResult, snapshotID, nodeID, rule
 	// 관리 대상만 남기고, 뺀 수는 고지용으로 보존한다.
 	kept, excluded := policy.Apply(findings)
 
-	snap := &history.Snapshot{
+	return &history.Snapshot{
 		ID:              snapshotID,
 		NodeID:          nodeID,
 		Findings:        kept,
@@ -138,13 +196,7 @@ func Normalize(results []*discoveryv1.CollectionResult, snapshotID, nodeID, rule
 		Completeness:    comp,
 		RulesetVersion:  rulesetVersion,
 		ExcludedByScope: excluded,
-	}
-	if store != nil {
-		if err := store.Append(snap); err != nil { // append-only(§1.2)
-			return nil, err
-		}
-	}
-	return snap, nil
+	}, nil
 }
 
 // EdgeIdentity — 엣지 동일성(인벤토리 설계 §7.3.2). **안정 필드 전부**다: 방향·주소·포트·

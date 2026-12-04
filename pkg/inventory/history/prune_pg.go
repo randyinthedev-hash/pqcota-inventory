@@ -75,6 +75,27 @@ func (p *PgStore) pruneNode(ctx context.Context, node string, pol Policy, now ti
 		p.org, node, ids).Scan(&np.Observations); err != nil {
 		return nil, err
 	}
+	// 지울 관측의 출처(연결·적재 시도·참조 없는 원천 결과)를 함께 센다·정리한다. 관측 행보다 먼저다.
+	var seqs []int64
+	srows, err := tx.Query(ctx, `SELECT seq FROM pqcota_observations WHERE org=$1 AND node_id=$2 AND snapshot_id = ANY($3)`, p.org, node, ids)
+	if err != nil {
+		return nil, err
+	}
+	for srows.Next() {
+		var q int64
+		if err := srows.Scan(&q); err != nil {
+			srows.Close()
+			return nil, err
+		}
+		seqs = append(seqs, q)
+	}
+	srows.Close()
+	if err := srows.Err(); err != nil {
+		return nil, err
+	}
+	if np.SourceResults, np.SourceLinks, np.LoadAttempts, err = p.pruneLedgerTx(ctx, tx, seqs, apply); err != nil {
+		return nil, err
+	}
 	if !apply {
 		return np, nil
 	}
@@ -88,9 +109,9 @@ func (p *PgStore) pruneNode(ctx context.Context, node string, pol Policy, now ti
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO pqcota_retention_events(org,node_id,pruned_upto,snapshots,observations,policy)
-		 VALUES($1,$2,$3,$4,$5,$6)`,
-		p.org, node, np.UpTo, np.Snapshots, np.Observations, pol.String()); err != nil {
+		`INSERT INTO pqcota_retention_events(org,node_id,pruned_upto,snapshots,observations,policy,source_results,source_links,load_attempts)
+		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		p.org, node, np.UpTo, np.Snapshots, np.Observations, pol.String(), np.SourceResults, np.SourceLinks, np.LoadAttempts); err != nil {
 		return nil, err
 	}
 	return np, tx.Commit(ctx)
@@ -99,7 +120,7 @@ func (p *PgStore) pruneNode(ctx context.Context, node string, pol Policy, now ti
 // RetentionEvents — 그 노드에 일어난 절단 기록(오래된 것부터).
 func (p *PgStore) RetentionEvents(nodeID string) ([]RetentionEvent, error) {
 	rows, err := p.pool.Query(context.Background(),
-		`SELECT node_id, pruned_upto, snapshots, observations, policy, executed_at
+		`SELECT node_id, pruned_upto, snapshots, observations, policy, executed_at, source_results, source_links, load_attempts
 		 FROM pqcota_retention_events WHERE org=$1 AND node_id=$2 ORDER BY seq ASC`, p.org, nodeID)
 	if err != nil {
 		return nil, err
@@ -108,7 +129,8 @@ func (p *PgStore) RetentionEvents(nodeID string) ([]RetentionEvent, error) {
 	var out []RetentionEvent
 	for rows.Next() {
 		var e RetentionEvent
-		if err := rows.Scan(&e.NodeID, &e.PrunedUpTo, &e.Snapshots, &e.Observations, &e.Policy, &e.ExecutedAt); err != nil {
+		if err := rows.Scan(&e.NodeID, &e.PrunedUpTo, &e.Snapshots, &e.Observations, &e.Policy, &e.ExecutedAt,
+			&e.SourceResults, &e.SourceLinks, &e.LoadAttempts); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
