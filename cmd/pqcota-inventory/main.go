@@ -13,6 +13,7 @@
 //	pqcota-inventory -snapshot <id>        # 스냅샷 단건 상세(자산 + 관측 엣지)
 //	pqcota-inventory -diff <과거id>,<최신id> # 두 스냅샷 사이의 변화(첫=과거·둘째=최신; 역순이면 경고)
 //	pqcota-inventory -init-schema          # 인벤토리 단계의 표 전부를 만들고 끝난다(한 트랜잭션)
+//	pqcota-inventory -source-result <규칙>:<해시> -out <파일> [-part result|cbom|raw]  # 원천 결과 하나를 꺼낸다
 //
 // env PQCOTA_DSN 필수 — pqcota-ingest와 같은 저장소.
 //
@@ -46,18 +47,27 @@ func main() {
 	obsNode := flag.String("observations", "", "list a node's observations with their load time, source results and original observation times")
 	obsSeq := flag.Int64("observation", 0, "one observation: its source results and each load attempt with its signature check (key fingerprints only)")
 	topology := flag.String("topology", "", `write the observed topology as DOT to this path ("-" = standard output): one line per stored record, each node's current snapshot`)
+	srcRef := flag.String("source-result", "", `write one stored source result to -out: "<hash rule>:<hash>" as -observation shows them; the hash is checked before anything is written`)
+	srcPart := flag.String("part", partResult, "with -source-result: result (the whole result as JSON) · cbom (the CycloneDX body as stored) · raw (the raw capture as stored)")
+	srcOut := flag.String("out", "", "with -source-result: the file to write; an existing file is not overwritten")
 	initSchema := flag.Bool("init-schema", false, "create every inventory table (history, metadata, source evidence) in one transaction and exit; run it as the schema owner, and again after each upgrade")
 	flag.Parse()
 
 	if *initSchema {
-		if *histNode != "" || *snapID != "" || *diffPair != "" || *topology != "" || *obsNode != "" || *obsSeq != 0 || flag.NArg() > 0 {
-			fmt.Fprintln(os.Stderr, "-init-schema only creates the schema; it does not take -history, -snapshot, -diff, -topology, -observations, -observation or arguments")
+		if *histNode != "" || *snapID != "" || *diffPair != "" || *topology != "" || *obsNode != "" || *obsSeq != 0 || *srcRef != "" || flag.NArg() > 0 {
+			fmt.Fprintln(os.Stderr, "-init-schema only creates the schema; it does not take -history, -snapshot, -diff, -topology, -observations, -observation, -source-result or arguments")
 			os.Exit(2)
 		}
 	}
-	if picked := countSet(*histNode != "", *snapID != "", *diffPair != "", *topology != "", *obsNode != "", *obsSeq != 0); picked > 1 || (picked == 1 && flag.NArg() > 0) {
-		fmt.Fprintln(os.Stderr, "use one of -history, -snapshot, -diff, -topology, -observations, -observation at a time, without arguments")
+	if picked := countSet(*histNode != "", *snapID != "", *diffPair != "", *topology != "", *obsNode != "", *obsSeq != 0, *srcRef != ""); picked > 1 || (picked == 1 && flag.NArg() > 0) {
+		fmt.Fprintln(os.Stderr, "use one of -history, -snapshot, -diff, -topology, -observations, -observation, -source-result at a time, without arguments")
 		os.Exit(2)
+	}
+	// -source-result의 인자는 접속하기 전에 본다. 모양이 틀리면 종료 2, 모르는 해시 규칙이면 종료 1.
+	var srcRule, srcHash string
+	if code, err := sourceResultArgs(*srcRef, *srcPart, *srcOut, flagSet("part"), &srcRule, &srcHash); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(code)
 	}
 
 	dsn := os.Getenv("PQCOTA_DSN")
@@ -77,6 +87,13 @@ func main() {
 	}
 	defer hist.Close()
 
+	if *srcRef != "" {
+		if err := writeSourceResult(hist, srcRule, srcHash, *srcPart, *srcOut, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *topology != "" {
 		os.Exit(writeTopology(hist, dsn, *topology, os.Stdout, os.Stderr))
 	}
@@ -284,4 +301,42 @@ func observations(store history.Store, node string, seq int64) (string, error) {
 		return "", fmt.Errorf("reading load attempts: %w", err)
 	}
 	return inventory.RenderObservation(o, srcs, atts), nil
+}
+
+// flagSet — 명령줄에 그 플래그가 실제로 주어졌나(기본값과 같은 값을 준 경우도 참이다).
+func flagSet(name string) bool {
+	set := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+// sourceResultArgs — -source-result·-part·-out의 짝을 본다. 오류면 종료 코드와 함께 돌려준다.
+func sourceResultArgs(ref, part, out string, partSet bool, rule, hash *string) (int, error) {
+	if ref == "" {
+		if partSet || out != "" {
+			return 2, fmt.Errorf("-part and -out only work with -source-result")
+		}
+		return 0, nil
+	}
+	switch part {
+	case partResult, partCBOM, partRaw:
+	default:
+		return 2, fmt.Errorf("-part takes result, cbom or raw (got %q)", part)
+	}
+	if out == "" {
+		return 2, fmt.Errorf("-source-result needs -out <file>: the bytes are written to a file and not printed to the terminal")
+	}
+	r, h, err := sourceResultRef(ref)
+	if err != nil {
+		return 2, err
+	}
+	if err := checkHashRule(r); err != nil {
+		return 1, err
+	}
+	*rule, *hash = r, h
+	return 0, nil
 }

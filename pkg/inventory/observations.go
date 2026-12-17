@@ -76,7 +76,8 @@ func RenderObservation(o *history.Observation, sources []history.SourceResult, a
 		if c == "" {
 			c = "(not stated)"
 		}
-		fmt.Fprintf(&b, "    %-20s %-22s %-28s %s\n", ts(s.CollectedAt), c, s.HashRule, short16(s.Hash))
+		// 해시는 64자 전부다. `-source-result <규칙>:<해시>`에 그대로 넣어 원천 결과를 꺼낸다.
+		fmt.Fprintf(&b, "    %-20s %-22s %-28s %s\n", ts(s.CollectedAt), c, s.HashRule, s.Hash)
 	}
 	fmt.Fprintf(&b, "\n  load attempts (%d)\n", len(attempts))
 	for _, a := range attempts {

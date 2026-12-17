@@ -375,9 +375,10 @@ func IngestCBOM(raw []byte, targetNodeID string, verifySig func([]byte) bool, sn
 //
 // 판은 검증이 본문에서 읽은 값이다(ValidateCBOM이 1.6·1.7만 통과시킨다). 예전에는 1.7 입력도 "1.6"으로 적었다.
 //
-// RawCapture에 받은 바이트를 그대로 싣지만, **스냅샷 이력은 이것을 보관하지 않는다.** 정규화가 남기는 것은
-// finding·엣지·완전성뿐이다. 받은 CBOM 원문을 보관하려면 소스 근거 경로(pqcota-cbom-ingest --source-evidence,
-// sourceevidence/store)를 쓴다.
+// cbom_cyclonedx와 raw_capture에 받은 바이트를 그대로 싣는다. 스냅샷에 남는 것은 정규화가 만든 finding·엣지·완전성이지만,
+// v0.21.0부터 이 결과 자체가 원천 결과(pqcota_source_results)로 보관되므로 받은 CBOM도 바이트 그대로 남는다
+// (`pqcota-inventory -source-result … -part cbom`으로 꺼낸다). 소스 근거로 저장하는 경로(pqcota-cbom-ingest
+// --source-evidence)는 따로 원문을 두고 pqcota-source-evidence --input으로 꺼낸다.
 func cbomResult(raw []byte, env *commonv1.Envelope, specVersion string) *discoveryv1.CollectionResult {
 	return &discoveryv1.CollectionResult{
 		Envelope:             env, // ARTIFACT Envelope(SV-2)

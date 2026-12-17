@@ -322,6 +322,7 @@ pqcota-discover-view <results-dir> [nodes.json] [topology-out.dot]
 pqcota-inventory [-history <node>] [-snapshot <id>] [-diff <past-id>,<latest-id>]
 pqcota-inventory -topology <out.dot | ->
 pqcota-inventory -observations <node> | -observation <seq>
+pqcota-inventory -source-result <hash-rule>:<hash> -out <file> [-part result|cbom|raw]
 pqcota-inventory -init-schema
 ```
 
@@ -334,10 +335,27 @@ pqcota-inventory -init-schema
 | `-diff <past-id>,<latest-id>` | 두 스냅샷 사이의 **변경**: `added`, `removed`, `changed` |
 | `-observations <node>` | 그 노드의 **관측 목록**: 적재 시각, 스냅샷, 원천 결과와 그 `collected_at` 범위, 적재 시도(아래) |
 | `-observation <seq>` | 관측 하나의 **원천 결과**와 모든 **적재 시도**. 시도마다 결과별 서명 검증 사실(키는 지문만) |
+| `-source-result <규칙>:<해시> -out <파일>` | 저장된 **원천 결과 하나**의 해시를 확인한 뒤 파일로 씁니다. `-part`로 결과 전체, 그 CBOM, 원시 수집 가운데 하나를 고릅니다(아래) |
 | `-topology <out.dot \| ->` | **관측한 토폴로지**를 DOT로 씁니다. 노드마다 현재 스냅샷을 읽고, 저장된 기록 하나에 선 하나입니다(아래) |
 | `-init-schema` | 인벤토리 테이블을 만들고 끝납니다. 다른 옵션과 함께 쓰지 않습니다([데이터베이스 준비](#데이터베이스-준비)) |
 
 **`-observations`와 `-observation`은 관측마다 어디서 왔는지 보여 줍니다**(v0.21.0부터). 목록은 관측마다 적재 시각(`loaded`, 관측한 때가 아니라 적재한 때), 스냅샷, 원천 결과 수, 그 결과들의 `collected_at` 범위(`collected`), 적재 시도 수, 앞 관측의 재처리인지를 냅니다. 관측 하나를 보면 원천 결과(수집기, `collected_at`, 해시 규칙과 해시)와 모든 적재 시도를 냅니다. 시도마다 결과별 서명 검증 사실과 키 지문을 함께 적습니다. v0.21.0 전에 적재한 관측은 출처 기록이 없다고 적습니다.
+
+**`-source-result`는 그 원천 결과 하나를 저장된 그대로 파일로 씁니다.** 해시 규칙과 64자 해시를 `-observation`이 보여 준 그대로 주고, `-out`으로 파일을 줍니다.
+
+| `-part` | 쓰는 것 |
+|---|---|
+| `result`(기본) | 결과 전체를 JSON으로. 봉투, CBOM, 원시 수집, 연결, 처음 받은 사본의 서명이 들어 있습니다 |
+| `cbom` | CycloneDX 본문(`cbom_cyclonedx`)을 바이트 그대로. `pqcota-cbom-ingest <파일> <노드>`로 적재한 CBOM이면 그 파일과 같습니다 |
+| `raw` | 원시 수집(`raw_capture`)을 바이트 그대로. 그 형식(`raw_format`)은 표준 오류에 적습니다 |
+
+- **쓰기 전에 해시를 확인합니다.** 어느 `-part`든 저장된 결과 전체의 해시가 요청한 해시와 같아야 합니다. 다르면 아무것도 쓰지 않고 종료 상태 1로 끝납니다. 해시 규칙은 `pqcota-result-canonical/v1`만 확인하고, 모르는 규칙도 같은 방식으로 거부합니다.
+- **서명은 처음 받은 사본의 것입니다.** 다시 적재한 결과는 다른 서명으로 올 수 있습니다. 그 서명들과 검증 여부는 적재 시도마다 기록돼 있고(`-observation`), 꺼낸 파일이 그것을 대신하지 않습니다. 해시는 서명을 덮지 않으므로, 이 확인으로 저장된 서명이 그대로인지까지는 알 수 없습니다.
+- `result` 파일은 받은 바이트 그대로가 아닙니다. 저장소가 결과를 JSON으로 두기 때문에 키 순서와 공백이 다릅니다. 같은 것은 결과이고, 그래서 해시도 같습니다.
+- 고른 부분이 비어 있으면(연결만 있는 수집에는 CBOM이 없습니다) 아무것도 쓰지 않고 종료 상태 1로 끝납니다. 있는 파일은 덮어쓰지 않고, 바이트를 터미널에 찍지 않습니다.
+- 표준 오류에는 노드, 수집기(적히지 않았으면 그렇다고), 결과에 적힌 시각, 처음 저장한 시각, 쓴 크기와 SHA-256을 적습니다.
+- v0.21.0 전에 적재한 결과는 남아 있지 않고, `pqcota-prune`은 지우는 관측의 원천 결과를 함께 지웁니다. 그런 결과는 없다고 답합니다.
+- `pqcota-cbom-ingest --source-evidence`로 보관한 CBOM은 원천 결과가 아닙니다. 그것은 `pqcota-source-evidence --input`으로 꺼냅니다.
 
 조회는 테이블을 만들지 않습니다. 테이블이 없으면 `-init-schema`를 안내하고 종료 상태 1로 멈추며, 읽기 권한만 있는 계정으로도 실행됩니다.
 

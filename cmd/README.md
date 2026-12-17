@@ -329,6 +329,7 @@ It prints the discovered assets (OpenSSL, JCA) and the grade of each observed co
 pqcota-inventory [-history <node>] [-snapshot <id>] [-diff <past-id>,<latest-id>]
 pqcota-inventory -topology <out.dot | ->
 pqcota-inventory -observations <node> | -observation <seq>
+pqcota-inventory -source-result <hash-rule>:<hash> -out <file> [-part result|cbom|raw]
 pqcota-inventory -init-schema
 ```
 
@@ -341,10 +342,27 @@ Run with no arguments it prints **the latest snapshot of every node + a grade ta
 | `-diff <past-id>,<latest-id>` | the **changes** between two snapshots: `added`, `removed`, `changed` |
 | `-observations <node>` | lists that node's **observations**: load time, snapshot, source results and their `collected_at` range, load attempts (below) |
 | `-observation <seq>` | one observation: its **source results** and every **load attempt** with each result's signature check (key fingerprints only) |
+| `-source-result <rule>:<hash> -out <file>` | writes **one stored source result** to a file, after checking its hash; `-part` picks the whole result, its CBOM or its raw capture (below) |
 | `-topology <out.dot \| ->` | writes the **observed topology** as DOT: every node's current snapshot, one line per stored record (below) |
 | `-init-schema` | creates the inventory tables and exits. It takes no other option ([setting up the database](#setting-up-the-database)) |
 
 **`-observations` and `-observation` show where each observation came from** (from v0.21.0). The list gives, per observation, the load time (`loaded`, when it was loaded, not when it was observed), the snapshot, the number of source results, the range of their `collected_at` times (`collected`), the number of load attempts, and whether it reprocesses an earlier observation. One observation shows its source results (collector, `collected_at`, hash rule and hash) and every load attempt with, for each result, its signature check and key fingerprint. Observations loaded before v0.21.0 have no source record and say so.
+
+**`-source-result` writes out one of those source results** as it was stored. Give the hash rule and the full hash exactly as `-observation` shows them, and a file with `-out`:
+
+| `-part` | What is written |
+|---|---|
+| `result` (default) | the whole result as JSON: envelope, CBOM, raw capture, connections and the signature of the first copy received |
+| `cbom` | the CycloneDX body (`cbom_cyclonedx`) byte for byte. For a CBOM loaded with `pqcota-cbom-ingest <file> <node>`, it is the file you loaded |
+| `raw` | the raw capture (`raw_capture`) byte for byte; its format (`raw_format`) is given on standard error |
+
+- **The hash is checked before anything is written**, for every `-part`: the stored result as a whole has to hash to the hash you asked for. If it does not, nothing is written and the status is 1. Only the rule `pqcota-result-canonical/v1` is checked; an unknown rule is refused the same way.
+- **The signature is the first copy's.** A result loaded again may arrive with another signature. Those signatures, and whether each was verified, are in each load attempt (`-observation`); the file does not stand for them. The hash does not cover the signature, so the check does not show that the stored signature is unchanged.
+- The `result` file is not the bytes that were received: the store keeps the result as JSON, so key order and spacing differ. What is the same is the result, and so its hash.
+- If the part asked for is empty (a capture with connections only has no CBOM), nothing is written and the status is 1. An existing file is not overwritten. The bytes are never printed to the terminal.
+- Standard error names the node, the collector (or "not stated"), the time in the result, when it was first stored, and the size and SHA-256 of what was written.
+- Results loaded before v0.21.0 were not kept, and `pqcota-prune` removes the source results of the observations it deletes; for those it says there is no such source result.
+- A CBOM kept with `pqcota-cbom-ingest --source-evidence` is not a source result. Write it out with `pqcota-source-evidence --input` instead.
 
 The query does not create tables. If they are missing it points to `-init-schema` and stops with status 1, and it runs with an account that can only read.
 
