@@ -4,7 +4,7 @@ English · [한국어](README.ko.md)
 
 The CLIs (Go binaries) of the inventory stage. They **load into the center** what the collectors observed, and **read back**, read-only, what has accumulated. They are sorted into five categories.
 
-**Every command prints its version with `--version` (or `-version`) given alone**, for example `pqcota-ingest v0.21.0 (go1.26.12 linux/amd64)`, and does nothing else. A build that is not a release says `not a release build`. The source commit is in the release manifest, not in this line. Given together with other arguments, `--version` is read like any other argument.
+**Every command prints its version with `--version` (or `-version`) given alone**, for example `pqcota-ingest v0.22.0 (go1.26.12 linux/amd64)`, and does nothing else. A build that is not a release says `not a release build`. The source commit is in the release manifest, not in this line. Given together with other arguments, `--version` is read like any other argument.
 
 ## Setting up the database
 
@@ -348,7 +348,7 @@ Run with no arguments it prints **the latest snapshot of every node + a grade ta
 
 **`-observations` and `-observation` show where each observation came from** (from v0.21.0). The list gives, per observation, the load time (`loaded`, when it was loaded, not when it was observed), the snapshot, the number of source results, the range of their `collected_at` times (`collected`), the number of load attempts, and whether it reprocesses an earlier observation. One observation shows its source results (collector, `collected_at`, hash rule and hash) and every load attempt with, for each result, its signature check and key fingerprint. Observations loaded before v0.21.0 have no source record and say so.
 
-**`-source-result` writes out one of those source results** as it was stored. Give the hash rule and the full hash exactly as `-observation` shows them, and a file with `-out`:
+**`-source-result` writes out one of those source results** as it was stored (from v0.22.0). Give the hash rule and the full hash exactly as `-observation` shows them, and a file with `-out`:
 
 | `-part` | What is written |
 |---|---|
