@@ -157,15 +157,9 @@ func Build(in Input) ([]byte, Summary, error) {
 		}
 		if cng := f.GetCng(); cng != nil {
 			var provides []string
-			for _, a := range cng.GetAlgorithms() {
-				if a.GetName() == "" {
-					continue
-				}
-				ref := "algorithm:" + a.GetName()
-				if _, seen := algs[ref]; !seen {
-					algs[ref] = algorithmComponent(ref, a)
-				}
-				provides = append(provides, ref)
+			for _, a := range findingAlgorithms(f.GetId(), cng.GetAlgorithms()) {
+				algs[a.BomRef] = a
+				provides = append(provides, a.BomRef)
 			}
 			if len(provides) > 0 {
 				deps = append(deps, dependency{Ref: c.BomRef, Provides: uniqSorted(provides)})
@@ -329,6 +323,42 @@ func libraryComponent(f *discoveryv1.Finding) (component, bool) {
 	return c, true
 }
 
+// findingAlgorithms — finding 하나가 열거한 알고리즘을 컴포넌트로. **finding마다 따로** 만든다. 이름만으로
+// 노드 전체에서 합치면 다른 finding이 같은 이름에 붙인 종류·provider가 사라진다. 한 finding 안에서는 이름·종류·
+// provider가 모두 같은 항목만 합친다. 같은 이름이 다른 내용으로 두 번 오면 둘 다 남기고, 정렬한 순서로 둘째부터
+// 「#2」를 붙인다(입력 순서와 무관하다).
+func findingAlgorithms(findingID string, in []*discoveryv1.CngAlgorithm) []component {
+	type alg struct {
+		a   *discoveryv1.CngAlgorithm
+		key string
+	}
+	seen := map[string]bool{}
+	var list []alg
+	for _, a := range in {
+		if a.GetName() == "" {
+			continue
+		}
+		k := a.GetName() + "\x00" + a.GetClass() + "\x00" + strings.Join(a.GetProviders(), "\x00")
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		list = append(list, alg{a, k})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].key < list[j].key })
+	var out []component
+	n := map[string]int{}
+	for _, x := range list {
+		n[x.a.GetName()]++
+		ref := "algorithm:" + findingID + ":" + x.a.GetName()
+		if c := n[x.a.GetName()]; c > 1 {
+			ref += fmt.Sprintf("#%d", c)
+		}
+		out = append(out, algorithmComponent(ref, x.a))
+	}
+	return out
+}
+
 // algorithmComponent — CNG가 열거한 알고리즘. 이름은 CNG가 부른 그대로다.
 func algorithmComponent(ref string, a *discoveryv1.CngAlgorithm) component {
 	cp := &cryptoProperties{AssetType: "algorithm"}
@@ -342,13 +372,13 @@ func algorithmComponent(ref string, a *discoveryv1.CngAlgorithm) component {
 }
 
 // cngPrimitive — CNG 종류에서 CycloneDX primitive로. 뜻이 한 가지로 정해지는 것만 옮긴다. cipher는 블록인지
-// 스트림인지 CNG 종류만으로 알 수 없어 옮기지 않는다.
+// 스트림인지, rng는 결정론적 난수 생성기(drbg)인지 CNG 종류만으로 알 수 없어 옮기지 않는다. 원래 종류는
+// pqcota:cng.class에 그대로 남는다.
 var cngPrimitive = map[string]string{
 	"hash":                  "hash",
 	"signature":             "signature",
 	"secret-agreement":      "key-agree",
 	"asymmetric-encryption": "pke",
-	"rng":                   "drbg",
 	"key-derivation":        "kdf",
 }
 

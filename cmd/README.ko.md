@@ -366,7 +366,7 @@ pqcota-inventory -init-schema
 |---|---|
 | OpenSSL·JCA·CNG 발견 항목 | `library` 컴포넌트. 판은 관측한 경우에만 넣고, OpenSSL 경로는 `evidence.occurrences`에도 넣습니다 |
 | 발견 항목의 앱 키 | 그 라이브러리를 `dependsOn`하는 `application` 컴포넌트. 프로세스가 아니라 앱 키를 나타냅니다. 프로세스 여럿이 한 키를 쓸 수 있습니다 |
-| CNG가 열거한 알고리즘 | CNG가 부른 이름 그대로의 `cryptographic-asset` 컴포넌트. CNG 라이브러리가 `provides`합니다 |
+| CNG가 열거한 알고리즘 | CNG가 부른 이름 그대로의 `cryptographic-asset` 컴포넌트. 그것을 열거한 라이브러리마다 하나씩 두고, 그 라이브러리가 `provides`합니다. CNG 종류는 속성으로 남기고, `primitive`는 종류만으로 정해질 때만 넣습니다(`cipher`·`rng`에는 넣지 않습니다) |
 | 준비도·FIPS·조치 판정, 탐지 방법, 근거 강도 | `pqcota:` 속성에만 넣고 표준 필드로 옮기지 않습니다 |
 | 노드, 스냅샷 id, 규칙 세트, 내용 지문, 완전성, 스코프에서 뺀 자산 수 | `metadata`의 `pqcota:` 속성 |
 | 이 스냅샷의 관측마다, 그리고 그 원천 결과 | `metadata`의 `pqcota:observation`과 `pqcota:source_result`. 원천 결과마다 원래 관측 시각을 적고, v0.21.0 전에 적재한 관측은 출처 기록이 없다고 적습니다 |

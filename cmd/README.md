@@ -373,7 +373,7 @@ Run with no arguments it prints **the latest snapshot of every node + a grade ta
 |---|---|
 | an OpenSSL, JCA or CNG finding | a `library` component. Its version only if it was observed; an OpenSSL path also goes in `evidence.occurrences` |
 | an app key on a finding | an `application` component that `dependsOn` that library. It stands for the app key, not a process: several processes can share one key |
-| an algorithm the CNG listed | a `cryptographic-asset` component under its CNG name, which the CNG library `provides` |
+| an algorithm the CNG listed | a `cryptographic-asset` component under its CNG name, one for each library that listed it, which that library `provides`. Its CNG class is kept as a property; `primitive` is set only when the class settles it, not for `cipher` or `rng` |
 | readiness, FIPS and remediation verdicts, detection method, evidence strength | `pqcota:` properties only, never standard fields |
 | node, snapshot id, ruleset, content fingerprint, completeness, assets excluded by scope | `pqcota:` properties in `metadata` |
 | each observation of this snapshot and its source results | `pqcota:observation` and `pqcota:source_result` in `metadata`, with each result's original observation time; an observation loaded before v0.21.0 says it has no source record |

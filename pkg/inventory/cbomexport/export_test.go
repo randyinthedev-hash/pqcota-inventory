@@ -6,6 +6,9 @@ package cbomexport
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +51,9 @@ func testSnapshot() *history.Snapshot {
 						{Name: "ML-DSA", Class: "signature", Providers: []string{"Microsoft Primitive Provider"}},
 						{Name: "AES", Class: "cipher", Providers: []string{"Microsoft Primitive Provider"}},
 						{Name: "SHA256", Class: "hash"},
-						{Name: "ML-DSA", Class: "signature"}, // 같은 이름이 두 번 와도 컴포넌트는 하나
+						{Name: "ML-DSA", Class: "signature"}, // 같은 이름이지만 provider가 다르다 — 둘 다 남는다
+						{Name: "SHA256", Class: "hash"},      // 완전히 같은 항목은 하나로
+						{Name: "RNG", Class: "rng"},
 					}}}},
 			{Id: "f-external"}, // 외부 CBOM에서 온 런타임 미식별 finding — 이름이 남지 않는다
 		},
@@ -175,11 +180,12 @@ func TestApplications(t *testing.T) {
 	}
 }
 
-// C3: 알고리즘은 CNG가 열거한 것만, 이름 그대로다. 관계는 CNG 라이브러리의 provides뿐이다. cipher처럼 뜻이
-// 하나로 정해지지 않는 종류는 primitive를 넣지 않는다. OpenSSL·JCA에는 알고리즘 관계를 만들지 않는다.
+// C3: 알고리즘은 CNG가 열거한 것만, 이름 그대로다. 관계는 CNG 라이브러리의 provides뿐이다. cipher·rng처럼 뜻이
+// 하나로 정해지지 않는 종류는 primitive를 넣지 않고 원래 종류를 속성에 남긴다. OpenSSL·JCA에는 알고리즘 관계를
+// 만들지 않는다. 한 finding 안에서 이름이 같아도 내용이 다르면 둘 다 남고, 완전히 같은 항목만 합친다.
 func TestAlgorithms(t *testing.T) {
 	_, d, sum := build(t, testInput())
-	if sum.Algorithms != 3 {
+	if sum.Algorithms != 5 {
 		t.Fatalf("algorithms %d", sum.Algorithms)
 	}
 	prims := map[string]string{}
@@ -193,19 +199,24 @@ func TestAlgorithms(t *testing.T) {
 			if c.CryptoProperties.AlgorithmProperties != nil {
 				p = c.CryptoProperties.AlgorithmProperties.Primitive
 			}
-			prims[c.Name] = p
+			prims[c.BomRef] = p
+			if c.BomRef == "algorithm:f-cng:RNG" && prop(c.Properties, "pqcota:cng.class") != "rng" {
+				t.Errorf("rng class not kept: %+v", c.Properties)
+			}
 		} else if c.CryptoProperties != nil {
 			t.Errorf("%s carries cryptoProperties", c.Name)
 		}
 	}
-	if prims["ML-DSA"] != "signature" || prims["SHA256"] != "hash" || prims["AES"] != "" || len(prims) != 3 {
+	if prims["algorithm:f-cng:ML-DSA"] != "signature" || prims["algorithm:f-cng:ML-DSA#2"] != "signature" ||
+		prims["algorithm:f-cng:SHA256"] != "hash" || prims["algorithm:f-cng:AES"] != "" || prims["algorithm:f-cng:RNG"] != "" || len(prims) != 5 {
 		t.Errorf("primitives %v", prims)
 	}
 	var provides int
 	for _, dp := range d.Dependencies {
 		if len(dp.Provides) > 0 {
 			provides++
-			if dp.Ref != "finding:f-cng" || strings.Join(dp.Provides, " ") != "algorithm:AES algorithm:ML-DSA algorithm:SHA256" {
+			if dp.Ref != "finding:f-cng" || strings.Join(dp.Provides, " ") !=
+				"algorithm:f-cng:AES algorithm:f-cng:ML-DSA algorithm:f-cng:ML-DSA#2 algorithm:f-cng:RNG algorithm:f-cng:SHA256" {
 				t.Errorf("provides %+v", dp)
 			}
 		}
@@ -316,5 +327,139 @@ func TestValidates(t *testing.T) {
 	empty, _, err := Build(Input{Snapshot: &history.Snapshot{ID: "s", NodeID: "n"}, Selection: SelectedCurrent, ExportedAt: exported})
 	if err != nil || !ingest.ValidateCBOM(empty).OK || !bytes.Contains(empty, []byte(`"components": []`)) {
 		t.Errorf("empty snapshot: %v\n%s", err, empty)
+	}
+}
+
+// C3b: CNG의 rng는 drbg로 단정하지 않는다. CycloneDX의 drbg는 결정론적 난수 생성기를 뜻하는데, 수집된 종류만으로는
+// 그것을 알 수 없다. primitive를 넣지 않고 원래 종류를 남긴다.
+func TestRNGIsNotDRBG(t *testing.T) {
+	b, d, _ := build(t, testInput())
+	if bytes.Contains(b, []byte(`"drbg"`)) {
+		t.Error("rng was exported as drbg")
+	}
+	for _, c := range d.Components {
+		if c.Name == "RNG" && (c.CryptoProperties == nil || c.CryptoProperties.AlgorithmProperties != nil || prop(c.Properties, "pqcota:cng.class") != "rng") {
+			t.Errorf("RNG: %+v %+v", c.CryptoProperties, c.Properties)
+		}
+	}
+}
+
+// C3c: 서로 다른 CNG finding이 같은 이름을 다른 종류·provider로 보고하면 둘 다 남고, 각 라이브러리의 provides는
+// 자기 관측을 가리킨다. finding 순서와 finding 안의 알고리즘 순서를 뒤집어도 같은 바이트다.
+func TestAlgorithmsPerFinding(t *testing.T) {
+	cng := func(id string, algs ...*discoveryv1.CngAlgorithm) *discoveryv1.Finding {
+		return &discoveryv1.Finding{Id: id, CryptoRuntime: commonv1.CryptoRuntime_CRYPTO_RUNTIME_WIN_CNG,
+			RuntimeAxes: &discoveryv1.Finding_Cng{Cng: &discoveryv1.CngAxes{Algorithms: algs}}}
+	}
+	mk := func(reverse bool) Input {
+		a := []*discoveryv1.CngAlgorithm{{Name: "ML-KEM", Class: "secret-agreement", Providers: []string{"Microsoft Primitive Provider"}},
+			{Name: "SHA256", Class: "hash", Providers: []string{"Microsoft Primitive Provider"}}}
+		b := []*discoveryv1.CngAlgorithm{{Name: "ML-KEM", Class: "asymmetric-encryption", Providers: []string{"Vendor KSP"}},
+			{Name: "SHA256", Class: "hash", Providers: []string{"Vendor KSP"}}}
+		fs := []*discoveryv1.Finding{cng("f-a", a...), cng("f-b", b...)}
+		if reverse {
+			a[0], a[1] = a[1], a[0]
+			b[0], b[1] = b[1], b[0]
+			fs[0], fs[1] = fs[1], fs[0]
+		}
+		return Input{Snapshot: &history.Snapshot{ID: "s", NodeID: "n", Findings: fs}, Selection: SelectedNamed, ExportedAt: exported}
+	}
+	b1, d, sum := build(t, mk(false))
+	b2, _, _ := build(t, mk(true))
+	// 스냅샷의 내용 지문은 CNG가 열거한 순서까지 담는다(관측한 그대로다). 그 값만 가리고 견준다.
+	fp := regexp.MustCompile(`("pqcota:snapshot.content_fingerprint",\s*"value": ")[0-9a-f]+`)
+	if a, b := fp.ReplaceAll(b1, []byte("${1}X")), fp.ReplaceAll(b2, []byte("${1}X")); !bytes.Equal(a, b) {
+		t.Errorf("the input order changed the bytes:\n%s\n---\n%s", a, b)
+	}
+	if sum.Algorithms != 4 {
+		t.Fatalf("algorithms %d", sum.Algorithms)
+	}
+	got := map[string]string{}
+	for _, c := range d.Components {
+		if c.Type == "cryptographic-asset" {
+			got[c.BomRef] = prop(c.Properties, "pqcota:cng.class") + "|" + prop(c.Properties, "pqcota:cng.providers") + "|" + c.CryptoProperties.AlgorithmProperties.Primitive
+		}
+	}
+	want := map[string]string{
+		"algorithm:f-a:ML-KEM": "secret-agreement|Microsoft Primitive Provider|key-agree",
+		"algorithm:f-b:ML-KEM": "asymmetric-encryption|Vendor KSP|pke",
+		"algorithm:f-a:SHA256": "hash|Microsoft Primitive Provider|hash",
+		"algorithm:f-b:SHA256": "hash|Vendor KSP|hash",
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	for _, dp := range d.Dependencies {
+		for _, p := range dp.Provides {
+			if !strings.HasPrefix(p, "algorithm:"+strings.TrimPrefix(dp.Ref, "finding:")+":") {
+				t.Errorf("%s provides %s, which is not its own observation", dp.Ref, p)
+			}
+		}
+	}
+}
+
+// C14: bom-ref는 중복이 없고, dependencies의 ref·dependsOn·provides는 모두 문서 안의 bom-ref를 가리킨다.
+func TestReferences(t *testing.T) {
+	for name, in := range map[string]Input{"full": testInput(),
+		"empty": {Snapshot: &history.Snapshot{ID: "s", NodeID: "n"}, Selection: SelectedCurrent, ExportedAt: exported}} {
+		_, d, _ := build(t, in)
+		refs := map[string]int{}
+		for _, c := range d.Components {
+			refs[c.BomRef]++
+		}
+		for r, n := range refs {
+			if n > 1 || r == "" {
+				t.Errorf("%s: bom-ref %q appears %d times", name, r, n)
+			}
+		}
+		for _, dp := range d.Dependencies {
+			for _, r := range append(append([]string{dp.Ref}, dp.DependsOn...), dp.Provides...) {
+				if refs[r] != 1 {
+					t.Errorf("%s: dependency points at %q, which is not in the document", name, r)
+				}
+			}
+		}
+	}
+}
+
+// 공식 CycloneDX 스키마 검증용 견본(계획 §9.6). PQCOTA_CBOM_SAMPLE_DIR이 있을 때만 그 폴더에 쓴다. 스키마는
+// 리포에 넣지 않으므로 검증은 이 견본을 밖에서 돌린다.
+func TestWriteSchemaSamples(t *testing.T) {
+	dir := os.Getenv("PQCOTA_CBOM_SAMPLE_DIR")
+	if dir == "" {
+		t.Skip("PQCOTA_CBOM_SAMPLE_DIR is not set")
+	}
+	full := testInput()
+	pick := func(runtime commonv1.CryptoRuntime) Input {
+		in := testInput()
+		var fs []*discoveryv1.Finding
+		for _, f := range in.Snapshot.Findings {
+			if f.GetCryptoRuntime() == runtime {
+				fs = append(fs, f)
+			}
+		}
+		in.Snapshot.Findings = fs
+		in.Snapshot.Edges = nil
+		return in
+	}
+	jca := pick(commonv1.CryptoRuntime_CRYPTO_RUNTIME_JCA)
+	jca.Snapshot.Findings[0].GetJca().Instances = []*discoveryv1.JcaInstance{{VariantKey: strings.Repeat("c", 64), JavaHome: "/opt/jdk",
+		ChainObserved: true, ProviderSet: []string{"SUN", "SunJCE"}, Count: 2}}
+	for name, in := range map[string]Input{
+		"openssl": pick(commonv1.CryptoRuntime_CRYPTO_RUNTIME_OPENSSL),
+		"jca":     jca,
+		"cng":     pick(commonv1.CryptoRuntime_CRYPTO_RUNTIME_WIN_CNG),
+		"empty":   {Snapshot: &history.Snapshot{ID: "s", NodeID: "n"}, Selection: SelectedCurrent, ToolVersion: "devel", ExportedAt: exported},
+		"full":    full,
+	} {
+		b, _, err := Build(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".cdx.json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
