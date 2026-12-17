@@ -4,7 +4,7 @@ English · [한국어](README.ko.md)
 
 The CLIs (Go binaries) of the inventory stage. They **load into the center** what the collectors observed, and **read back**, read-only, what has accumulated. They are sorted into five categories.
 
-**Every command prints its version with `--version` (or `-version`) given alone**, for example `pqcota-ingest v0.22.0 (go1.26.12 linux/amd64)`, and does nothing else. A build that is not a release says `not a release build`. The source commit is in the release manifest, not in this line. Given together with other arguments, `--version` is read like any other argument.
+**Every command prints its version with `--version` (or `-version`) given alone**, for example `pqcota-ingest v0.23.0 (go1.26.12 linux/amd64)`, and does nothing else. A build that is not a release says `not a release build`. The source commit is in the release manifest, not in this line. Given together with other arguments, `--version` is read like any other argument.
 
 ## Setting up the database
 
@@ -367,7 +367,7 @@ Run with no arguments it prints **the latest snapshot of every node + a grade ta
 - Results loaded before v0.21.0 were not kept, and `pqcota-prune` removes the source results of the observations it deletes; for those it says there is no such source result.
 - A CBOM kept with `pqcota-cbom-ingest --source-evidence` is not a source result. Write it out with `pqcota-source-evidence --input` instead.
 
-**`-cbom` exports one stored snapshot as a CycloneDX 1.6 document**, for tools outside pqcota. Name the node for its current snapshot, or `<node>@<snapshot id>` (as `-history` shows the id) for that snapshot, and give a file with `-out`. One document is one snapshot of one node: snapshots of different nodes were stored at different times, and a document has one timestamp.
+**`-cbom` exports one stored snapshot as a CycloneDX 1.6 document** (from v0.23.0), for tools outside pqcota. Name the node for its current snapshot, or `<node>@<snapshot id>` (as `-history` shows the id) for that snapshot, and give a file with `-out`. One document is one snapshot of one node: snapshots of different nodes were stored at different times, and a document has one timestamp.
 
 | In the snapshot | In the document |
 |---|---|
