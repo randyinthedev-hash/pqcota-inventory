@@ -330,6 +330,7 @@ pqcota-inventory [-history <node>] [-snapshot <id>] [-diff <past-id>,<latest-id>
 pqcota-inventory -topology <out.dot | ->
 pqcota-inventory -observations <node> | -observation <seq>
 pqcota-inventory -source-result <hash-rule>:<hash> -out <file> [-part result|cbom|raw]
+pqcota-inventory -cbom <node>[@<snapshot-id>] -out <file>
 pqcota-inventory -init-schema
 ```
 
@@ -343,6 +344,7 @@ Run with no arguments it prints **the latest snapshot of every node + a grade ta
 | `-observations <node>` | lists that node's **observations**: load time, snapshot, source results and their `collected_at` range, load attempts (below) |
 | `-observation <seq>` | one observation: its **source results** and every **load attempt** with each result's signature check (key fingerprints only) |
 | `-source-result <rule>:<hash> -out <file>` | writes **one stored source result** to a file, after checking its hash; `-part` picks the whole result, its CBOM or its raw capture (below) |
+| `-cbom <node>[@<snapshot-id>] -out <file>` | writes **one stored snapshot as a CycloneDX 1.6 document**: the node's current snapshot, or the one named (below) |
 | `-topology <out.dot \| ->` | writes the **observed topology** as DOT: every node's current snapshot, one line per stored record (below) |
 | `-init-schema` | creates the inventory tables and exits. It takes no other option ([setting up the database](#setting-up-the-database)) |
 
@@ -364,6 +366,23 @@ Run with no arguments it prints **the latest snapshot of every node + a grade ta
 - Standard error names the node, the collector (or "not stated"), the time in the result, when it was first stored, and the size and SHA-256 of what was written.
 - Results loaded before v0.21.0 were not kept, and `pqcota-prune` removes the source results of the observations it deletes; for those it says there is no such source result.
 - A CBOM kept with `pqcota-cbom-ingest --source-evidence` is not a source result. Write it out with `pqcota-source-evidence --input` instead.
+
+**`-cbom` exports one stored snapshot as a CycloneDX 1.6 document**, for tools outside pqcota. Name the node for its current snapshot, or `<node>@<snapshot id>` (as `-history` shows the id) for that snapshot, and give a file with `-out`. One document is one snapshot of one node: snapshots of different nodes were stored at different times, and a document has one timestamp.
+
+| In the snapshot | In the document |
+|---|---|
+| an OpenSSL, JCA or CNG finding | a `library` component. Its version only if it was observed; an OpenSSL path also goes in `evidence.occurrences` |
+| an app key on a finding | an `application` component that `dependsOn` that library. It stands for the app key, not a process: several processes can share one key |
+| an algorithm the CNG listed | a `cryptographic-asset` component under its CNG name, which the CNG library `provides` |
+| readiness, FIPS and remediation verdicts, detection method, evidence strength | `pqcota:` properties only, never standard fields |
+| node, snapshot id, ruleset, content fingerprint, completeness, assets excluded by scope | `pqcota:` properties in `metadata` |
+| each observation of this snapshot and its source results | `pqcota:observation` and `pqcota:source_result` in `metadata`, with each result's original observation time; an observation loaded before v0.21.0 says it has no source record |
+
+- **Only relations a collector observed are made.** No algorithm-use relation comes from matching app keys. The algorithms of OpenSSL and JCA are not exported: the inventory does not keep them per library.
+- **Times are kept apart.** `metadata.timestamp` is the export time. When the snapshot was stored (a load time) and when each source result was observed are separate properties.
+- **What is not exported is counted.** Observed communication edges, and findings whose runtime was not identified (they keep no component name; write out their source result with `-source-result`), are not listed; their counts are in `metadata`. Assets excluded by the scope policy are counted with the note that exclusion is not absence.
+- A missing node or snapshot, a snapshot of another node, or an existing file means nothing is written and the status is 1. A malformed target, a missing `-out`, `-part`, or another query option alongside stops with status 2 before connecting.
+- Standard error names the node, the snapshot and how it was chosen, its load time, the number of observations, what was exported and counted, and the size and SHA-256 of the file. The document is checked with the same check as a received CBOM before it is written.
 
 The query does not create tables. If they are missing it points to `-init-schema` and stops with status 1, and it runs with an account that can only read.
 

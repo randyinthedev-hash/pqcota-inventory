@@ -323,6 +323,7 @@ pqcota-inventory [-history <node>] [-snapshot <id>] [-diff <past-id>,<latest-id>
 pqcota-inventory -topology <out.dot | ->
 pqcota-inventory -observations <node> | -observation <seq>
 pqcota-inventory -source-result <hash-rule>:<hash> -out <file> [-part result|cbom|raw]
+pqcota-inventory -cbom <node>[@<snapshot-id>] -out <file>
 pqcota-inventory -init-schema
 ```
 
@@ -336,6 +337,7 @@ pqcota-inventory -init-schema
 | `-observations <node>` | 그 노드의 **관측 목록**: 적재 시각, 스냅샷, 원천 결과와 그 `collected_at` 범위, 적재 시도(아래) |
 | `-observation <seq>` | 관측 하나의 **원천 결과**와 모든 **적재 시도**. 시도마다 결과별 서명 검증 사실(키는 지문만) |
 | `-source-result <규칙>:<해시> -out <파일>` | 저장된 **원천 결과 하나**의 해시를 확인한 뒤 파일로 씁니다. `-part`로 결과 전체, 그 CBOM, 원시 수집 가운데 하나를 고릅니다(아래) |
+| `-cbom <노드>[@<스냅샷 id>] -out <파일>` | 저장된 **스냅샷 하나를 CycloneDX 1.6 문서로** 씁니다. 노드의 현재 스냅샷이나 지정한 스냅샷입니다(아래) |
 | `-topology <out.dot \| ->` | **관측한 토폴로지**를 DOT로 씁니다. 노드마다 현재 스냅샷을 읽고, 저장된 기록 하나에 선 하나입니다(아래) |
 | `-init-schema` | 인벤토리 테이블을 만들고 끝납니다. 다른 옵션과 함께 쓰지 않습니다([데이터베이스 준비](#데이터베이스-준비)) |
 
@@ -357,6 +359,23 @@ pqcota-inventory -init-schema
 - 표준 오류에는 노드, 수집기(적히지 않았으면 그렇다고), 결과에 적힌 시각, 처음 저장한 시각, 쓴 크기와 SHA-256을 적습니다.
 - v0.21.0 전에 적재한 결과는 남아 있지 않고, `pqcota-prune`은 지우는 관측의 원천 결과를 함께 지웁니다. 그런 결과는 없다고 답합니다.
 - `pqcota-cbom-ingest --source-evidence`로 보관한 CBOM은 원천 결과가 아닙니다. 그것은 `pqcota-source-evidence --input`으로 꺼냅니다.
+
+**`-cbom`은 저장된 스냅샷 하나를 CycloneDX 1.6 문서로 씁니다.** pqcota 밖의 도구에 넘기는 용도입니다. 노드만 주면 그 노드의 현재 스냅샷이고, `<노드>@<스냅샷 id>`(id는 `-history`가 보여 주는 그대로)로 주면 그 스냅샷입니다. `-out`으로 파일을 줍니다. 문서 하나는 노드 하나의 스냅샷 하나입니다. 노드마다 스냅샷을 저장한 시각이 다른데 문서의 시각은 하나뿐이라 여러 노드를 묶지 않습니다.
+
+| 스냅샷에 있는 것 | 문서에 들어가는 것 |
+|---|---|
+| OpenSSL·JCA·CNG 발견 항목 | `library` 컴포넌트. 판은 관측한 경우에만 넣고, OpenSSL 경로는 `evidence.occurrences`에도 넣습니다 |
+| 발견 항목의 앱 키 | 그 라이브러리를 `dependsOn`하는 `application` 컴포넌트. 프로세스가 아니라 앱 키를 나타냅니다. 프로세스 여럿이 한 키를 쓸 수 있습니다 |
+| CNG가 열거한 알고리즘 | CNG가 부른 이름 그대로의 `cryptographic-asset` 컴포넌트. CNG 라이브러리가 `provides`합니다 |
+| 준비도·FIPS·조치 판정, 탐지 방법, 근거 강도 | `pqcota:` 속성에만 넣고 표준 필드로 옮기지 않습니다 |
+| 노드, 스냅샷 id, 규칙 세트, 내용 지문, 완전성, 스코프에서 뺀 자산 수 | `metadata`의 `pqcota:` 속성 |
+| 이 스냅샷의 관측마다, 그리고 그 원천 결과 | `metadata`의 `pqcota:observation`과 `pqcota:source_result`. 원천 결과마다 원래 관측 시각을 적고, v0.21.0 전에 적재한 관측은 출처 기록이 없다고 적습니다 |
+
+- **관계는 수집기가 직접 관측한 것만 만듭니다.** 앱 키가 같다는 것만으로 알고리즘 사용 관계를 만들지 않습니다. OpenSSL과 JCA의 알고리즘은 내보내지 않습니다. 인벤토리가 라이브러리마다 알고리즘을 두지 않기 때문입니다.
+- **시각을 섞지 않습니다.** `metadata.timestamp`는 내보낸 시각입니다. 스냅샷을 저장한 시각(적재 시각)과 원천 결과마다의 관측 시각은 따로 적습니다.
+- **내보내지 않은 것은 셉니다.** 관측된 통신 연결 간선과, 런타임을 알아내지 못한 발견 항목(컴포넌트 이름이 남지 않습니다. 원천 결과는 `-source-result`로 꺼냅니다)은 싣지 않고 `metadata`에 수를 적습니다. 스코프 정책으로 뺀 자산은 제외가 부재가 아니라는 설명과 함께 셉니다.
+- 노드나 스냅샷이 없거나, 다른 노드의 스냅샷이거나, 파일이 이미 있으면 아무것도 쓰지 않고 종료 상태 1로 끝납니다. 대상의 모양이 틀렸거나, `-out`이 없거나, `-part`나 다른 조회 옵션과 함께 쓰면 접속하기 전에 종료 상태 2로 멈춥니다.
+- 표준 오류에는 노드, 스냅샷과 고른 방식, 그 적재 시각, 관측 수, 내보낸 것과 센 것, 파일의 크기와 SHA-256을 적습니다. 쓰기 전에 받은 CBOM과 같은 검사로 문서를 확인합니다.
 
 조회는 테이블을 만들지 않습니다. 테이블이 없으면 `-init-schema`를 안내하고 종료 상태 1로 멈추며, 읽기 권한만 있는 계정으로도 실행됩니다.
 
