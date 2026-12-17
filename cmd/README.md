@@ -357,6 +357,7 @@ Run with no arguments it prints **the latest snapshot of every node + a grade ta
 | `raw` | the raw capture (`raw_capture`) byte for byte; its format (`raw_format`) is given on standard error |
 
 - **The hash is checked before anything is written**, for every `-part`: the stored result as a whole has to hash to the hash you asked for. If it does not, nothing is written and the status is 1. Only the rule `pqcota-result-canonical/v1` is checked; an unknown rule is refused the same way.
+- **Argument errors stop with status 2 before connecting:** a reference that is not `<hash rule>:<64-character hash>`, a missing `-out`, an unknown `-part`, `-part` or `-out` without `-source-result`, or another query option alongside. No file is written.
 - **The signature is the first copy's.** A result loaded again may arrive with another signature. Those signatures, and whether each was verified, are in each load attempt (`-observation`); the file does not stand for them. The hash does not cover the signature, so the check does not show that the stored signature is unchanged.
 - The `result` file is not the bytes that were received: the store keeps the result as JSON, so key order and spacing differ. What is the same is the result, and so its hash.
 - If the part asked for is empty (a capture with connections only has no CBOM), nothing is written and the status is 1. An existing file is not overwritten. The bytes are never printed to the terminal.
