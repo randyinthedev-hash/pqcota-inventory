@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -199,25 +200,36 @@ func TestAlgorithms(t *testing.T) {
 			if c.CryptoProperties.AlgorithmProperties != nil {
 				p = c.CryptoProperties.AlgorithmProperties.Primitive
 			}
-			prims[c.BomRef] = p
-			if c.BomRef == "algorithm:f-cng:RNG" && prop(c.Properties, "pqcota:cng.class") != "rng" {
+			prims[c.Name+"|"+prop(c.Properties, "pqcota:cng.providers")] = p
+			if c.Name == "RNG" && prop(c.Properties, "pqcota:cng.class") != "rng" {
 				t.Errorf("rng class not kept: %+v", c.Properties)
 			}
 		} else if c.CryptoProperties != nil {
 			t.Errorf("%s carries cryptoProperties", c.Name)
 		}
 	}
-	if prims["algorithm:f-cng:ML-DSA"] != "signature" || prims["algorithm:f-cng:ML-DSA#2"] != "signature" ||
-		prims["algorithm:f-cng:SHA256"] != "hash" || prims["algorithm:f-cng:AES"] != "" || prims["algorithm:f-cng:RNG"] != "" || len(prims) != 5 {
+	var mlDSA []string
+	for k, p := range prims {
+		if strings.HasPrefix(k, "ML-DSA|") && p == "signature" {
+			mlDSA = append(mlDSA, k)
+		}
+	}
+	if len(mlDSA) != 2 || prims["SHA256|"] != "hash" || prims["AES|"] != "" || prims["RNG|"] != "" || len(prims) != 5 {
 		t.Errorf("primitives %v", prims)
 	}
+	var want []string
+	for _, c := range d.Components {
+		if c.Type == "cryptographic-asset" {
+			want = append(want, c.BomRef)
+		}
+	}
+	sort.Strings(want)
 	var provides int
 	for _, dp := range d.Dependencies {
 		if len(dp.Provides) > 0 {
 			provides++
-			if dp.Ref != "finding:f-cng" || strings.Join(dp.Provides, " ") !=
-				"algorithm:f-cng:AES algorithm:f-cng:ML-DSA algorithm:f-cng:ML-DSA#2 algorithm:f-cng:RNG algorithm:f-cng:SHA256" {
-				t.Errorf("provides %+v", dp)
+			if dp.Ref != "finding:f-cng" || strings.Join(dp.Provides, " ") != strings.Join(want, " ") {
+				t.Errorf("provides %+v, want %v", dp, want)
 			}
 		}
 	}
@@ -374,28 +386,106 @@ func TestAlgorithmsPerFinding(t *testing.T) {
 	if sum.Algorithms != 4 {
 		t.Fatalf("algorithms %d", sum.Algorithms)
 	}
-	got := map[string]string{}
+	got := map[string]string{} // bom-ref → 이름|종류|provider|primitive
 	for _, c := range d.Components {
 		if c.Type == "cryptographic-asset" {
-			got[c.BomRef] = prop(c.Properties, "pqcota:cng.class") + "|" + prop(c.Properties, "pqcota:cng.providers") + "|" + c.CryptoProperties.AlgorithmProperties.Primitive
+			got[c.BomRef] = c.Name + "|" + prop(c.Properties, "pqcota:cng.class") + "|" + prop(c.Properties, "pqcota:cng.providers") + "|" + c.CryptoProperties.AlgorithmProperties.Primitive
 		}
 	}
-	want := map[string]string{
-		"algorithm:f-a:ML-KEM": "secret-agreement|Microsoft Primitive Provider|key-agree",
-		"algorithm:f-b:ML-KEM": "asymmetric-encryption|Vendor KSP|pke",
-		"algorithm:f-a:SHA256": "hash|Microsoft Primitive Provider|hash",
-		"algorithm:f-b:SHA256": "hash|Vendor KSP|hash",
+	ms, vk := []string{"Microsoft Primitive Provider"}, []string{"Vendor KSP"}
+	want := map[string]map[string]string{ // finding → bom-ref → 내용
+		"f-a": {
+			algorithmRef("f-a", &discoveryv1.CngAlgorithm{Name: "ML-KEM", Class: "secret-agreement", Providers: ms}): "ML-KEM|secret-agreement|Microsoft Primitive Provider|key-agree",
+			algorithmRef("f-a", &discoveryv1.CngAlgorithm{Name: "SHA256", Class: "hash", Providers: ms}):             "SHA256|hash|Microsoft Primitive Provider|hash",
+		},
+		"f-b": {
+			algorithmRef("f-b", &discoveryv1.CngAlgorithm{Name: "ML-KEM", Class: "asymmetric-encryption", Providers: vk}): "ML-KEM|asymmetric-encryption|Vendor KSP|pke",
+			algorithmRef("f-b", &discoveryv1.CngAlgorithm{Name: "SHA256", Class: "hash", Providers: vk}):                  "SHA256|hash|Vendor KSP|hash",
+		},
 	}
-	for k, v := range want {
-		if got[k] != v {
-			t.Errorf("%s = %q, want %q", k, got[k], v)
-		}
-	}
-	for _, dp := range d.Dependencies {
-		for _, p := range dp.Provides {
-			if !strings.HasPrefix(p, "algorithm:"+strings.TrimPrefix(dp.Ref, "finding:")+":") {
-				t.Errorf("%s provides %s, which is not its own observation", dp.Ref, p)
+	for f, refs := range want {
+		var own []string
+		for ref, v := range refs {
+			own = append(own, ref)
+			if got[ref] != v {
+				t.Errorf("%s %s = %q, want %q", f, ref, got[ref], v)
 			}
+		}
+		sort.Strings(own)
+		found := false
+		for _, dp := range d.Dependencies {
+			if dp.Ref == "finding:"+f {
+				found = true
+				if strings.Join(dp.Provides, " ") != strings.Join(own, " ") {
+					t.Errorf("%s provides %v, want its own %v", f, dp.Provides, own)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s has no provides", f)
+		}
+	}
+}
+
+// C3d: bom-ref가 겹치지 않는다. 한 finding이 이름 A를 서로 다른 내용으로 두 번, 이름 「A#2」를 한 번 보고해도 셋이
+// 모두 남고 bom-ref가 각각 다르다. provider 경계(「P1,P2」 하나와 「P1」「P2」 둘)도 섞이지 않는다. bom-ref는 표시
+// 이름과 무관한 해시이고 이름은 수집값 그대로다. provides는 셋을 각각 가리키고, 입력 순서를 뒤집어도 같은 바이트다.
+func TestAlgorithmRefsDoNotCollide(t *testing.T) {
+	mk := func(reverse bool) Input {
+		algs := []*discoveryv1.CngAlgorithm{
+			{Name: "A", Class: "hash", Providers: []string{"P"}},
+			{Name: "A", Class: "signature", Providers: []string{"P"}},
+			{Name: "A#2", Class: "hash", Providers: []string{"P"}},
+			{Name: "B", Class: "hash", Providers: []string{"P1,P2"}},
+			{Name: "B", Class: "hash", Providers: []string{"P1", "P2"}},
+		}
+		if reverse {
+			for i, j := 0, len(algs)-1; i < j; i, j = i+1, j-1 {
+				algs[i], algs[j] = algs[j], algs[i]
+			}
+		}
+		f := &discoveryv1.Finding{Id: "f", CryptoRuntime: commonv1.CryptoRuntime_CRYPTO_RUNTIME_WIN_CNG,
+			RuntimeAxes: &discoveryv1.Finding_Cng{Cng: &discoveryv1.CngAxes{Algorithms: algs}}}
+		return Input{Snapshot: &history.Snapshot{ID: "s", NodeID: "n", Findings: []*discoveryv1.Finding{f}}, Selection: SelectedNamed, ExportedAt: exported}
+	}
+	b1, d, sum := build(t, mk(false))
+	b2, _, _ := build(t, mk(true))
+	fp := regexp.MustCompile(`("pqcota:snapshot.content_fingerprint",\s*"value": ")[0-9a-f]+`)
+	if a, b := fp.ReplaceAll(b1, []byte("${1}X")), fp.ReplaceAll(b2, []byte("${1}X")); !bytes.Equal(a, b) {
+		t.Error("the input order changed the bytes")
+	}
+	if sum.Algorithms != 5 {
+		t.Fatalf("algorithms %d, want 5", sum.Algorithms)
+	}
+	refShape := regexp.MustCompile(`^algorithm:[0-9a-f]{64}$`)
+	var names []string
+	refs := map[string]bool{}
+	for _, c := range d.Components {
+		if c.Type != "cryptographic-asset" {
+			continue
+		}
+		if !refShape.MatchString(c.BomRef) || refs[c.BomRef] {
+			t.Errorf("bom-ref %q (shape or duplicate)", c.BomRef)
+		}
+		refs[c.BomRef] = true
+		names = append(names, c.Name+"/"+prop(c.Properties, "pqcota:cng.class"))
+	}
+	sort.Strings(names)
+	if got := strings.Join(names, " "); got != "A#2/hash A/hash A/signature B/hash B/hash" {
+		t.Errorf("names %q", got)
+	}
+	var provides []string
+	for _, dp := range d.Dependencies {
+		if dp.Ref == "finding:f" {
+			provides = dp.Provides
+		}
+	}
+	if len(provides) != 5 {
+		t.Fatalf("provides %v", provides)
+	}
+	for _, p := range provides {
+		if !refs[p] {
+			t.Errorf("provides %s, which is not an algorithm component", p)
 		}
 	}
 }

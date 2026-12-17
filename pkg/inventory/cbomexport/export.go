@@ -16,6 +16,8 @@
 package cbomexport
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -325,38 +327,39 @@ func libraryComponent(f *discoveryv1.Finding) (component, bool) {
 
 // findingAlgorithms — finding 하나가 열거한 알고리즘을 컴포넌트로. **finding마다 따로** 만든다. 이름만으로
 // 노드 전체에서 합치면 다른 finding이 같은 이름에 붙인 종류·provider가 사라진다. 한 finding 안에서는 이름·종류·
-// provider가 모두 같은 항목만 합친다. 같은 이름이 다른 내용으로 두 번 오면 둘 다 남기고, 정렬한 순서로 둘째부터
-// 「#2」를 붙인다(입력 순서와 무관하다).
+// provider 목록이 모두 같은 항목만 합친다. 순서는 bom-ref 순이라 입력 순서와 무관하다.
 func findingAlgorithms(findingID string, in []*discoveryv1.CngAlgorithm) []component {
-	type alg struct {
-		a   *discoveryv1.CngAlgorithm
-		key string
-	}
-	seen := map[string]bool{}
-	var list []alg
+	byRef := map[string]component{}
 	for _, a := range in {
 		if a.GetName() == "" {
 			continue
 		}
-		k := a.GetName() + "\x00" + a.GetClass() + "\x00" + strings.Join(a.GetProviders(), "\x00")
-		if seen[k] {
-			continue
+		ref := algorithmRef(findingID, a)
+		if _, seen := byRef[ref]; !seen {
+			byRef[ref] = algorithmComponent(ref, a)
 		}
-		seen[k] = true
-		list = append(list, alg{a, k})
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].key < list[j].key })
-	var out []component
-	n := map[string]int{}
-	for _, x := range list {
-		n[x.a.GetName()]++
-		ref := "algorithm:" + findingID + ":" + x.a.GetName()
-		if c := n[x.a.GetName()]; c > 1 {
-			ref += fmt.Sprintf("#%d", c)
-		}
-		out = append(out, algorithmComponent(ref, x.a))
+	out := make([]component, 0, len(byRef))
+	for _, ref := range sortedKeys(byRef) {
+		out = append(out, byRef[ref])
 	}
 	return out
+}
+
+// algorithmRef — 알고리즘 컴포넌트의 bom-ref. finding id·이름·종류·provider 목록을 JSON 배열로 직렬화해(경계가
+// 보존된다. 「A#2」라는 이름이나 쉼표가 든 provider도 다른 값과 섞이지 않는다) SHA-256을 취한다. 표시 이름은
+// 컴포넌트의 name에 수집값 그대로 둔다.
+func algorithmRef(findingID string, a *discoveryv1.CngAlgorithm) string {
+	providers := a.GetProviders()
+	if providers == nil {
+		providers = []string{}
+	}
+	b, err := json.Marshal([]any{findingID, a.GetName(), a.GetClass(), providers})
+	if err != nil {
+		panic(err) // 문자열만 담으므로 실패하지 않는다
+	}
+	sum := sha256.Sum256(b)
+	return "algorithm:" + hex.EncodeToString(sum[:])
 }
 
 // algorithmComponent — CNG가 열거한 알고리즘. 이름은 CNG가 부른 그대로다.
