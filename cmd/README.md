@@ -331,6 +331,7 @@ pqcota-inventory -topology <out.dot | ->
 pqcota-inventory -observations <node> | -observation <seq>
 pqcota-inventory -source-result <hash-rule>:<hash> -out <file> [-part result|cbom|raw]
 pqcota-inventory -cbom <node>[@<snapshot-id>] -out <file>
+pqcota-inventory -cbom <target> [-cbom <target> …] -out-dir <new-directory>
 pqcota-inventory -init-schema
 ```
 
@@ -345,6 +346,7 @@ Run with no arguments it prints **the latest snapshot of every node + a grade ta
 | `-observation <seq>` | one observation: its **source results** and every **load attempt** with each result's signature check (key fingerprints only) |
 | `-source-result <rule>:<hash> -out <file>` | writes **one stored source result** to a file, after checking its hash; `-part` picks the whole result, its CBOM or its raw capture (below) |
 | `-cbom <node>[@<snapshot-id>] -out <file>` | writes **one stored snapshot as a CycloneDX 1.6 document**: the node's current snapshot, or the one named (below) |
+| `-cbom <target> … -out-dir <dir>` | writes **one document per target and a `manifest.json`** into a new directory; repeat `-cbom` for each target (below) |
 | `-topology <out.dot \| ->` | writes the **observed topology** as DOT: every node's current snapshot, one line per stored record (below) |
 | `-init-schema` | creates the inventory tables and exits. It takes no other option ([setting up the database](#setting-up-the-database)) |
 
@@ -385,6 +387,15 @@ Run with no arguments it prints **the latest snapshot of every node + a grade ta
 - **What is not exported is counted.** Findings whose runtime was not identified (they keep no component name; write out their source result with `-source-result`) are not listed; their count is in `metadata`, next to the number of communication records exported. Assets excluded by the scope policy are counted with the note that exclusion is not absence.
 - A missing node or snapshot, a snapshot of another node, or an existing file means nothing is written and the status is 1. A malformed target, a missing `-out`, `-part`, or another query option alongside stops with status 2 before connecting.
 - Standard error names the node, the snapshot and how it was chosen, its load time, the number of observations, what was exported and counted, and the size and SHA-256 of the file. The document is checked with the same check as a received CBOM before it is written.
+
+**`-out-dir` exports several targets at once** (from v0.25.0, Linux only). Repeat `-cbom` for each target, for example `-cbom web-01 -cbom db-01@<snapshot id> -out-dir export`; a node ID can contain a comma, so one `-cbom` is always one target. The directory must not exist yet.
+
+- **One document per target, plus `manifest.json`.** Each document is the same, byte for byte, as `-out` would write for that target at the same moment. A file is named after its node, made safe for a file name, followed by 12 characters of a hash of the target (`web-01-24af8593ab98.cdx.json`), so nodes whose names differ only in case or in characters a file name cannot hold still get different files. Names are checked for collisions before anything is written.
+- **The manifest** lists, in the order given, each target's node, how the snapshot was chosen (`current` or `named`), the snapshot ID and when it was stored, the file name, its SHA-256, the number of components and of communication records. It says that the documents are snapshots stored at different times, and that client and server records in different documents are not paired or added up.
+- **Each target's snapshot is chosen once.** A load that arrives while the export runs does not change which snapshot a document and its manifest line describe.
+- **All or nothing until the directory appears.** Every target is read and every document built first; if one target fails, nothing is written and the status is 1. The files are written into a temporary directory `.pqcota-cbom-…` next to the destination and then moved into place with a rename that never replaces an existing directory. If the destination appears in the meantime, or the file system cannot do such a rename, nothing is written and the status is 1. The temporary directory of a run that was killed before that point is left behind and not removed automatically; another run may own it.
+- **Once the directory appears it is complete.** If confirming that it reached the disk fails after that, the directory is kept, the status is 1, standard error says the output is complete but its durability was not confirmed, and no success lines are printed. A run killed right after the move also leaves a complete directory without success lines, so judge success by the status.
+- More than one `-cbom` with `-out`, `-out` with `-out-dir`, the same target twice, or `-out-dir` on another system stops with status 2 before connecting. The directory is `0700` and the files `0600`.
 
 The query does not create tables. If they are missing it points to `-init-schema` and stops with status 1, and it runs with an account that can only read.
 
