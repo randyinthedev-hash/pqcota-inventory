@@ -121,8 +121,8 @@ func writeCBOM(store history.Store, target, out string, now time.Time, stderr io
 	if sum.SkippedFindings > 0 {
 		fmt.Fprintf(stderr, " · %d findings not listed (runtime not identified; see -source-result)", sum.SkippedFindings)
 	}
-	if sum.EdgesNotExported > 0 {
-		fmt.Fprintf(stderr, " · %d observed edges not exported", sum.EdgesNotExported)
+	if sum.Edges > 0 {
+		fmt.Fprintf(stderr, " · %d connection records (this node's own; not a count of connections)", sum.Edges)
 	}
 	fmt.Fprintln(stderr)
 	fmt.Fprintf(stderr, "wrote CycloneDX %s (%d bytes) to %s · sha256 %s\n", cbomexport.SpecVersion, len(data), view.Safe(out), hex.EncodeToString(ws[:]))

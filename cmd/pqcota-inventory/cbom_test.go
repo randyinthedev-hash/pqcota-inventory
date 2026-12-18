@@ -163,7 +163,7 @@ func TestCBOMPostgres(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "pg.cdx.json")
 	code, _, errOut := runInventory(t, scoped, "-cbom", "n1", "-out", path)
-	if code != 0 || !strings.Contains(errOut, "1 observed edges not exported") {
+	if code != 0 || !strings.Contains(errOut, "1 connection records (this node's own; not a count of connections)") {
 		t.Fatalf("exit %d %q", code, errOut)
 	}
 	pg, _ := os.ReadFile(path)

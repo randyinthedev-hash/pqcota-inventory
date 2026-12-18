@@ -18,6 +18,8 @@ import (
 	discoveryv1 "github.com/randyinthedev-hash/pqcota-common/gen/pqcota/discovery/v1"
 	"github.com/randyinthedev-hash/pqcota-inventory/pkg/inventory/history"
 	"github.com/randyinthedev-hash/pqcota-inventory/pkg/inventory/ingest"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // 2단계(계획 2026-12-17-cbom-export §9). 번호는 그 계획서의 시험 표다.
@@ -191,6 +193,9 @@ func TestAlgorithms(t *testing.T) {
 	}
 	prims := map[string]string{}
 	for _, c := range d.Components {
+		if c.CryptoProperties != nil && c.CryptoProperties.AssetType == "protocol" {
+			continue // 통신 기록(E1~E8)
+		}
 		if c.Type == "cryptographic-asset" {
 			if c.CryptoProperties == nil || c.CryptoProperties.AssetType != "algorithm" {
 				t.Errorf("%s: %+v", c.Name, c.CryptoProperties)
@@ -219,7 +224,7 @@ func TestAlgorithms(t *testing.T) {
 	}
 	var want []string
 	for _, c := range d.Components {
-		if c.Type == "cryptographic-asset" {
+		if c.Type == "cryptographic-asset" && c.CryptoProperties.AssetType == "algorithm" {
 			want = append(want, c.BomRef)
 		}
 	}
@@ -238,10 +243,11 @@ func TestAlgorithms(t *testing.T) {
 	}
 }
 
-// C4·C7: 이름이 없는 finding과 관측 엣지는 싣지 않고 수와 설명을 싣는다. 스코프 제외 수와 「제외는 부재가 아니다」도.
+// C4·C7: 이름이 없는 finding은 싣지 않고 수와 설명을 싣는다. 스코프 제외 수와 「제외는 부재가 아니다」도.
+// 통신 기록은 v0.24.0부터 싣는다(E1~E8). 실은 수와 「연결 수가 아니다」 설명이 metadata에 있다.
 func TestCountedNotListed(t *testing.T) {
 	_, d, sum := build(t, testInput())
-	if sum.SkippedFindings != 1 || sum.EdgesNotExported != 1 {
+	if sum.SkippedFindings != 1 || sum.Edges != 1 {
 		t.Fatalf("summary %+v", sum)
 	}
 	for _, c := range d.Components {
@@ -249,13 +255,16 @@ func TestCountedNotListed(t *testing.T) {
 			t.Errorf("an unnamed finding was listed: %+v", c)
 		}
 	}
-	for name, want := range map[string]string{"pqcota:findings_not_listed": "1", "pqcota:edges_not_exported": "1", "pqcota:excluded_by_scope": "2"} {
+	for name, want := range map[string]string{"pqcota:findings_not_listed": "1", "pqcota:edges_exported": "1", "pqcota:excluded_by_scope": "2"} {
 		if got := meta(d, name); len(got) != 1 || got[0] != want {
 			t.Errorf("%s = %v", name, got)
 		}
 	}
 	if n := meta(d, "pqcota:excluded_by_scope.note"); len(n) != 1 || !strings.Contains(n[0], "Exclusion is not absence") {
 		t.Errorf("exclusion note %v", n)
+	}
+	if n := meta(d, "pqcota:edges_exported.note"); len(n) != 1 || !strings.Contains(n[0], "not a count of connections") {
+		t.Errorf("edge note %v", n)
 	}
 }
 
@@ -534,6 +543,9 @@ func TestWriteSchemaSamples(t *testing.T) {
 		in.Snapshot.Edges = nil
 		return in
 	}
+	edgesOnly := testInput()
+	edgesOnly.Snapshot.Findings = nil
+	edgesOnly.Snapshot.Edges = edgeSamples()
 	jca := pick(commonv1.CryptoRuntime_CRYPTO_RUNTIME_JCA)
 	jca.Snapshot.Findings[0].GetJca().Instances = []*discoveryv1.JcaInstance{{VariantKey: strings.Repeat("c", 64), JavaHome: "/opt/jdk",
 		ChainObserved: true, ProviderSet: []string{"SUN", "SunJCE"}, Count: 2}}
@@ -543,6 +555,7 @@ func TestWriteSchemaSamples(t *testing.T) {
 		"cng":     pick(commonv1.CryptoRuntime_CRYPTO_RUNTIME_WIN_CNG),
 		"empty":   {Snapshot: &history.Snapshot{ID: "s", NodeID: "n"}, Selection: SelectedCurrent, ToolVersion: "devel", ExportedAt: exported},
 		"full":    full,
+		"edges":   edgesOnly,
 	} {
 		b, _, err := Build(in)
 		if err != nil {
@@ -552,4 +565,260 @@ func TestWriteSchemaSamples(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+// ── 통신 기록(계획 2026-12-18-cbom-followups §2, v0.24.0) ──
+
+var (
+	seenFirst = time.Date(2026, 12, 9, 23, 0, 0, 0, time.UTC)
+	seenLast  = time.Date(2026, 12, 9, 23, 5, 0, 0, time.UTC)
+)
+
+func edgeSamples() []*discoveryv1.ObservedEdge {
+	rt := commonv1.DetectionMethod_DETECTION_METHOD_RUNTIME_INTROSPECTION
+	return []*discoveryv1.ObservedEdge{
+		// TLS 클라이언트 기록: 앱을 잡았고, 협상 그룹·cipher·시각이 있다
+		{SrcNodeId: "n1", DstNodeId: "n2", DstAddr: "10.0.0.2:443", Port: 443, Protocol: discoveryv1.NetworkProtocol_NETWORK_PROTOCOL_TLS,
+			Role: discoveryv1.EdgeRole_EDGE_ROLE_CLIENT, NegotiatedGroup: "X25519MLKEM768", Cipher: "TLS_AES_128_GCM_SHA256",
+			DetectionMethod: rt, ObservedCount: 3, FirstSeen: timestamppb.New(seenFirst), LastSeen: timestamppb.New(seenLast),
+			AppKey: "/usr/bin/openssl", AppKeyKind: "exe-path"},
+		// SSH 서버 기록: 상대는 IP만, 포트는 받은 포트. 앱을 못 잡았다
+		{SrcNodeId: "n1", DstAddr: "10.0.0.9", Port: 22, Protocol: discoveryv1.NetworkProtocol_NETWORK_PROTOCOL_SSH,
+			Role: discoveryv1.EdgeRole_EDGE_ROLE_SERVER, NegotiatedGroup: "curve25519-sha256", DetectionMethod: rt, ObservedCount: 1},
+		// QUIC: 핸드셰이크가 암호화돼 그룹·cipher가 없다
+		{SrcNodeId: "n1", DstAddr: "10.0.0.3:443", Port: 443, Protocol: discoveryv1.NetworkProtocol_NETWORK_PROTOCOL_QUIC,
+			Role: discoveryv1.EdgeRole_EDGE_ROLE_CLIENT},
+		// 역할을 확인 못 한 기록(포트 0), 프로토콜도 불명
+		{SrcNodeId: "n1", DstAddr: "10.0.0.4"},
+		// 옛 기록: 역할이 없지만 포트가 있다
+		{SrcNodeId: "n1", DstAddr: "10.0.0.5:8443", Port: 8443, Protocol: discoveryv1.NetworkProtocol_NETWORK_PROTOCOL_TLS, NegotiatedGroup: "x25519"},
+	}
+}
+
+func edgeInput(es []*discoveryv1.ObservedEdge) Input {
+	in := testInput()
+	in.Snapshot.Findings = nil
+	in.Snapshot.Edges = es
+	return in
+}
+
+type edgeComp struct {
+	Type, Name string
+	BomRef     string `json:"bom-ref"`
+	Version    *string
+	Crypto     struct {
+		AssetType          string
+		ProtocolProperties *struct {
+			Type         string
+			Version      *string
+			CipherSuites []struct{ Name string }
+		}
+	} `json:"cryptoProperties"`
+	Properties []property
+}
+
+func edgeComps(t *testing.T, b []byte) []edgeComp {
+	t.Helper()
+	var d struct{ Components []edgeComp }
+	if err := json.Unmarshal(b, &d); err != nil {
+		t.Fatal(err)
+	}
+	var out []edgeComp
+	for _, c := range d.Components {
+		if c.Crypto.AssetType == "protocol" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func byPeer(cs []edgeComp) map[string]edgeComp {
+	m := map[string]edgeComp{}
+	for _, c := range cs {
+		m[prop(c.Properties, "pqcota:edge.peer_address")] = c
+	}
+	return m
+}
+
+// E1·E2·E4·E5: 프로토콜 대응, cipher가 없으면 cipherSuites 없음, 서버 기록, 역할 미확인. 역할과 포트는 따로
+// 보존하고(옛 기록의 포트를 0으로 만들지 않는다), 비어 있는 값(판·포트 0·시각·관측 수)은 싣지 않는다.
+func TestEdgeProtocolAssets(t *testing.T) {
+	b, _, sum := build(t, edgeInput(edgeSamples()))
+	if sum.Edges != 5 {
+		t.Fatalf("edges %d", sum.Edges)
+	}
+	m := byPeer(edgeComps(t, b))
+	type want struct{ typ, cipher, role, port, proto, first string }
+	for peer, w := range map[string]want{
+		"10.0.0.2:443":  {"tls", "TLS_AES_128_GCM_SHA256", "client", "443", "tls", "2026-12-09T23:00:00Z"},
+		"10.0.0.9":      {"ssh", "", "server", "22", "ssh", ""},
+		"10.0.0.3:443":  {"other", "", "client", "443", "quic", ""},
+		"10.0.0.4":      {"unknown", "", "unconfirmed", "", "", ""},
+		"10.0.0.5:8443": {"tls", "", "unconfirmed", "8443", "tls", ""},
+	} {
+		c, ok := m[peer]
+		if !ok {
+			t.Errorf("%s: no protocol asset", peer)
+			continue
+		}
+		pp := c.Crypto.ProtocolProperties
+		if c.Type != "cryptographic-asset" || pp == nil || pp.Type != w.typ || pp.Version != nil || c.Version != nil {
+			t.Errorf("%s: %+v", peer, c)
+			continue
+		}
+		if w.cipher == "" && pp.CipherSuites != nil || w.cipher != "" && (len(pp.CipherSuites) != 1 || pp.CipherSuites[0].Name != w.cipher) {
+			t.Errorf("%s: cipher suites %+v", peer, pp.CipherSuites)
+		}
+		for name, v := range map[string]string{"pqcota:edge.role": w.role, "pqcota:edge.port": w.port, "pqcota:edge.protocol": w.proto,
+			"pqcota:edge.first_seen": w.first, "pqcota:edge.observer": "n1"} {
+			if got := prop(c.Properties, name); got != v {
+				t.Errorf("%s: %s = %q, want %q", peer, name, got, v)
+			}
+		}
+	}
+	if c := m["10.0.0.4"]; prop(c.Properties, "pqcota:edge.observed_count") != "" || prop(c.Properties, "pqcota:edge.last_seen") != "" ||
+		prop(c.Properties, "pqcota:negotiated_group") != "" {
+		t.Errorf("empty values were filled in: %+v", c.Properties)
+	}
+	if c := m["10.0.0.2:443"]; prop(c.Properties, "pqcota:edge.peer_node") != "n2" || prop(c.Properties, "pqcota:edge.observed_count") != "3" ||
+		prop(c.Properties, "pqcota:edge.last_seen") != "2026-12-09T23:05:00Z" {
+		t.Errorf("client record: %+v", c.Properties)
+	}
+}
+
+// E3: 앱을 잡은 기록만 그 앱이 dependsOn한다. 못 잡은 기록에는 앱을 지어 붙이지 않고 「밝히지 못했다」고 적는다.
+// 라이브러리와 통신 기록 사이에는 관계가 없다(앱 키가 같아도).
+func TestEdgeApplications(t *testing.T) {
+	in := testInput()
+	in.Snapshot.Edges = edgeSamples()
+	in.Snapshot.Findings[0].AppKeys = append(in.Snapshot.Findings[0].AppKeys, "/usr/bin/openssl")
+	b, d, _ := build(t, in)
+	m := byPeer(edgeComps(t, b))
+	client := m["10.0.0.2:443"]
+	if prop(client.Properties, "pqcota:app_key") != "/usr/bin/openssl" || prop(client.Properties, "pqcota:app_key_kind") != "exe-path" {
+		t.Errorf("client app: %+v", client.Properties)
+	}
+	if s := m["10.0.0.9"]; prop(s.Properties, "pqcota:app_key") != "" || !strings.Contains(prop(s.Properties, "pqcota:app_key.note"), "does not mean there is none") {
+		t.Errorf("server without app: %+v", s.Properties)
+	}
+	var appDeps []string
+	for _, dp := range d.Dependencies {
+		for _, r := range append(dp.DependsOn, dp.Provides...) {
+			if strings.HasPrefix(r, "edge:") && dp.Ref != "application:/usr/bin/openssl" {
+				t.Errorf("%s relates to a connection record %s", dp.Ref, r)
+			}
+		}
+		if strings.HasPrefix(dp.Ref, "edge:") {
+			t.Errorf("a connection record has relations: %+v", dp)
+		}
+		if dp.Ref == "application:/usr/bin/openssl" {
+			appDeps = dp.DependsOn
+		}
+	}
+	if len(appDeps) != 2 || !contains(appDeps, client.BomRef) || !contains(appDeps, "finding:f-ssl-shared") {
+		t.Errorf("application dependsOn %v", appDeps)
+	}
+}
+
+// E6: bom-ref는 EdgeIdentity의 필드 전부를 경계가 보존되는 JSON 배열로 해시한다. 협상 그룹·cipher·탐지 방법·
+// 앱 키 종류만 다른 기록, 구분자 문자가 든 값도 모두 남는다. 같은 동일성은 정규화처럼 합친다(횟수 합, 시각 넓힘).
+// 입력 순서가 달라도 같은 바이트다.
+func TestEdgeRefsDoNotCollide(t *testing.T) {
+	base := func() *discoveryv1.ObservedEdge {
+		return &discoveryv1.ObservedEdge{SrcNodeId: "n1", DstAddr: "10.0.0.2:443", Port: 443,
+			Protocol: discoveryv1.NetworkProtocol_NETWORK_PROTOCOL_TLS, Role: discoveryv1.EdgeRole_EDGE_ROLE_CLIENT,
+			NegotiatedGroup: "x25519", Cipher: "TLS_AES_256_GCM_SHA384", ObservedCount: 1}
+	}
+	group, cipher, method, kind := base(), base(), base(), base()
+	group.NegotiatedGroup = "X25519MLKEM768"
+	cipher.Cipher = "TLS_AES_128_GCM_SHA256"
+	method.DetectionMethod = commonv1.DetectionMethod_DETECTION_METHOD_RUNTIME_INTROSPECTION
+	kind.AppKey, kind.AppKeyKind = "/usr/bin/openssl", "exe-path"
+	kind2 := proto.Clone(kind).(*discoveryv1.ObservedEdge)
+	kind2.AppKeyKind = "systemd-unit"
+	// 「|」로 이어 붙였다면 같은 문자열이 되는 두 기록
+	sepA, sepB := base(), base()
+	sepA.NegotiatedGroup, sepA.Cipher = "a|b", "c"
+	sepB.NegotiatedGroup, sepB.Cipher = "a", "b|c"
+	dupA, dupB := base(), base()
+	dupA.DstAddr, dupB.DstAddr = "10.0.0.7:443", "10.0.0.7:443"
+	dupA.ObservedCount, dupB.ObservedCount = 2, 3
+	dupA.FirstSeen, dupA.LastSeen = timestamppb.New(seenFirst), timestamppb.New(seenFirst)
+	dupB.FirstSeen, dupB.LastSeen = timestamppb.New(seenLast), timestamppb.New(seenLast)
+	es := []*discoveryv1.ObservedEdge{base(), group, cipher, method, kind, kind2, sepA, sepB, dupA, dupB}
+
+	b, _, sum := build(t, edgeInput(es))
+	if sum.Edges != 9 {
+		t.Fatalf("edges %d, want 9 (10 records, two with one identity)", sum.Edges)
+	}
+	cs := edgeComps(t, b)
+	refs := map[string]bool{}
+	pat := regexp.MustCompile(`^edge:[0-9a-f]{64}$`)
+	groups := map[string]int{}
+	for _, c := range cs {
+		if !pat.MatchString(c.BomRef) || refs[c.BomRef] {
+			t.Errorf("bad or repeated bom-ref %q", c.BomRef)
+		}
+		refs[c.BomRef] = true
+		groups[prop(c.Properties, "pqcota:negotiated_group")+"/"+c.Crypto.ProtocolProperties.CipherSuites[0].Name]++
+		if prop(c.Properties, "pqcota:edge.peer_address") == "10.0.0.7:443" {
+			if prop(c.Properties, "pqcota:edge.observed_count") != "5" || prop(c.Properties, "pqcota:edge.first_seen") != "2026-12-09T23:00:00Z" ||
+				prop(c.Properties, "pqcota:edge.last_seen") != "2026-12-09T23:05:00Z" {
+				t.Errorf("same identity not merged like normalize: %+v", c.Properties)
+			}
+		}
+	}
+	if groups["X25519MLKEM768/TLS_AES_256_GCM_SHA384"] != 1 || groups["x25519/TLS_AES_128_GCM_SHA256"] != 1 ||
+		groups["a|b/c"] != 1 || groups["a/b|c"] != 1 {
+		t.Errorf("records that differ only in group or cipher did not both stay: %v", groups)
+	}
+	if es[8].GetObservedCount() != 2 {
+		t.Error("the input was changed")
+	}
+
+	rev := make([]*discoveryv1.ObservedEdge, len(es))
+	for i, e := range es {
+		rev[len(es)-1-i] = e
+	}
+	b2, _, _ := build(t, edgeInput(rev))
+	// 내용 지문은 스냅샷의 것이고, 동일성이 같은 두 기록(dupA·dupB)의 저장 순서까지 담는다. 그것만 가리고 견준다.
+	fp := regexp.MustCompile(`("pqcota:snapshot.content_fingerprint",\s*"value": ")[0-9a-f]+`)
+	if x, y := fp.ReplaceAll(b, []byte("${1}X")), fp.ReplaceAll(b2, []byte("${1}X")); !bytes.Equal(x, y) {
+		t.Error("the input order changed the bytes")
+	}
+	// 동일성이 겹치지 않으면 지문까지 같다. 구분자가 든 두 기록(sepA·sepB)은 뺀다: 지문 v1은 정렬 키를 「|」로
+	// 잇기 때문에 그 둘을 같은 키로 본다(이 패키지 밖의 기존 규칙이다).
+	uniq := es[:6]
+	u1, _, _ := build(t, edgeInput(uniq))
+	urev := make([]*discoveryv1.ObservedEdge, len(uniq))
+	for i, e := range uniq {
+		urev[len(uniq)-1-i] = e
+	}
+	u2, _, _ := build(t, edgeInput(urev))
+	if !bytes.Equal(u1, u2) {
+		t.Error("the input order changed the bytes (no repeated identity)")
+	}
+}
+
+// E8: 등급은 협상 그룹에서 매긴 파생값이라 pqcota: 속성에만 있다. 그룹이 없으면 「unknown」이지 고전이 아니다.
+func TestEdgePostureStaysProperty(t *testing.T) {
+	b, _, _ := build(t, edgeInput(edgeSamples()))
+	m := byPeer(edgeComps(t, b))
+	for peer, want := range map[string]string{"10.0.0.2:443": "pqc-hybrid", "10.0.0.9": "classical", "10.0.0.3:443": "unknown", "10.0.0.5:8443": "classical"} {
+		if got := prop(m[peer].Properties, "pqcota:quantum_posture"); got != want {
+			t.Errorf("%s posture %q, want %q", peer, got, want)
+		}
+	}
+	if bytes.Contains(b, []byte(`"quantumSecurityLevel"`)) || bytes.Contains(b, []byte(`"nistQuantumSecurityLevel"`)) {
+		t.Error("the grade was moved into a standard field")
+	}
+}
+
+func contains(ss []string, s string) bool {
+	for _, x := range ss {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
