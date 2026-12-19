@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"time"
 
 	discoveryv1 "github.com/randyinthedev-hash/pqcota-common/gen/pqcota/discovery/v1"
@@ -24,6 +25,9 @@ import (
 //     거절하지 않는다.
 //   - 같은 관측을 다시 복원하면(같은 관측 키, 같은 내용) 아무것도 쓰지 않고 AlreadyPresent다. 이 확인이 노드 조건·순서보다
 //     먼저다. 같은 키에 다른 내용이면 거절한다.
+//   - 보존 정리가 복원한 관측을 지워도 복원 기록(pqcota_observation_restores)은 감사 정보로 남는다. 그 관측은 다시
+//     복원하지 않는다. 정리가 복원 뒤 보통 적재의 흔적을 지우면 노드를 닫는다(pqcota_restore_closures). 흔적이 지워져도
+//     차단이 풀리지 않게 하려는 것이다. 정리 경계와 같거나 앞선 관측은 AllowBeforeRetention일 때만 복원한다.
 //   - 새 관측은 관측도 스냅샷도 없는 노드, 또는 복원한 관측만 있고 그 뒤 보통 적재가 없은 노드에만 복원한다. 보통 적재는
 //     새 관측을 만들었든(created) 기존 관측을 돌려줬든(reused) 시도를 남기므로, 한 번이라도 있었으면 막힌다.
 //
@@ -79,6 +83,26 @@ type RestoreInput struct {
 	AllowBeforeRetention bool
 }
 
+// RestoreRecord — 복원 기록 한 줄. 정리가 관측을 지워도 남는다(Pruned가 참). 관측 번호는 다시 쓰지 않는다.
+type RestoreRecord struct {
+	ObservationSeq                             int64
+	ObservationKey                             string
+	OriginalSeq, FirstAttemptID, LastAttemptID int64
+	RestoredAt                                 time.Time
+	BeforeRetention                            bool // 정리 기록의 경계 이전(또는 같음)이라 명시적으로 허용해 복원했다
+	Pruned                                     bool // 그 관측을 정리가 지웠다
+}
+
+// RestoreState — 한 노드의 복원 상태. ClosedAt이 있으면 그 노드에는 더 복원하지 않는다.
+type RestoreState struct {
+	Records      []RestoreRecord // 원래 번호 순
+	ClosedAt     time.Time
+	ClosedReason string
+}
+
+// closeReasonPruned — 닫힘 사유. 정리가 보통 적재의 흔적을 지웠다.
+const closeReasonPruned = "pruning removed records of a normal load made after the restore"
+
 // RestoreRef — 복원한(또는 이미 있던) 관측.
 type RestoreRef struct {
 	Seq            int64
@@ -88,6 +112,7 @@ type RestoreRef struct {
 // ObservationRestorer — 보존한 관측을 원래 값으로 쓴다. Store·ObservationRecorder와 별개다.
 type ObservationRestorer interface {
 	RestoreObservation(in RestoreInput) (RestoreRef, error)
+	RestoreState(nodeID string) (RestoreState, error)
 }
 
 func micro(t time.Time) time.Time { return t.UTC().Truncate(time.Microsecond) }
@@ -273,10 +298,18 @@ func sameStoredSource(have *SourceResult, want SourceResult) bool {
 
 // ── 메모리 저장소 ───────────────────────────────────────────────────────────
 
+// memRestore — 복원 기록 한 줄. 정리가 관측을 지워도 남는다(감사 정보, 계획 9.1).
 type memRestore struct {
+	node, observationKey                   string
 	originalSeq, firstAttempt, lastAttempt int64
 	restoredAt                             time.Time
 	beforeRetention                        bool
+}
+
+// memClosure — 노드의 복원 닫힘. 정리가 보통 적재의 흔적을 지울 때 남긴다(계획 9.2).
+type memClosure struct {
+	at     time.Time
+	reason string
 }
 
 // RestoreObservation — ObservationRestorer.
@@ -308,25 +341,35 @@ func (m *MemStore) RestoreObservation(in RestoreInput) (RestoreRef, error) {
 		return RestoreRef{Seq: r.Seq, AlreadyPresent: true}, nil
 	}
 
-	// 7 노드 조건, 8 순서, 9 되돌림 근거.
+	// 7 노드 조건, 8 순서, 9 되돌림 근거. 순서·근거·시도 범위는 복원 기록으로 본다(관측이 정리로 지워져도 남는다).
+	if c, ok := m.ledger.closed[node]; ok {
+		return RestoreRef{}, refuse("restoring is closed on node %s since %s: %s", node, c.at.Format(time.RFC3339), c.reason)
+	}
 	var maxRestoredAttempt, lastOriginal int64
 	lastKey := ""
+	for _, rs := range m.ledger.restores {
+		if rs.node != node {
+			continue
+		}
+		if rs.observationKey == in.ObservationKey {
+			return RestoreRef{}, refuse("observation %d of node %s was restored and later removed by pruning", rs.originalSeq, node)
+		}
+		if rs.lastAttempt > maxRestoredAttempt {
+			maxRestoredAttempt = rs.lastAttempt
+		}
+		if rs.originalSeq > lastOriginal {
+			lastOriginal, lastKey = rs.originalSeq, rs.observationKey
+		}
+	}
 	referenced := map[string]bool{}
 	for _, r := range m.ledger.rows {
 		if r.NodeID != node {
 			continue
 		}
-		rs := m.ledger.restores[r.Seq]
-		if rs == nil {
+		if m.ledger.restores[r.Seq] == nil {
 			return RestoreRef{}, refuse("node %s has observations from normal loads; only a node with restored observations alone can take more", node)
 		}
 		referenced[r.SnapshotID] = true
-		if rs.lastAttempt > maxRestoredAttempt {
-			maxRestoredAttempt = rs.lastAttempt
-		}
-		if rs.originalSeq > lastOriginal {
-			lastOriginal, lastKey = rs.originalSeq, r.ObservationKey
-		}
 	}
 	for _, a := range m.ledger.attempts {
 		if a.NodeID == node && a.ID > maxRestoredAttempt {
@@ -405,7 +448,7 @@ func (m *MemStore) RestoreObservation(in RestoreInput) (RestoreRef, error) {
 		row.links = append(row.links, s.HashRule+"\x00"+s.Hash)
 	}
 	m.ledger.rows = append(m.ledger.rows, row)
-	rs := &memRestore{originalSeq: in.OriginalSeq, restoredAt: time.Now().UTC(), beforeRetention: before}
+	rs := &memRestore{node: node, observationKey: in.ObservationKey, originalSeq: in.OriginalSeq, restoredAt: time.Now().UTC(), beforeRetention: before}
 	for i, a := range in.Attempts {
 		m.attemptLocked(node, row.Seq, a.At, a.Outcome, a.Sources)
 		if i == 0 {
@@ -452,4 +495,64 @@ func (m *MemStore) restoredViewLocked(r *memObservation, rs *memRestore) restore
 		}
 	}
 	return v
+}
+
+// RestoreState — 노드의 복원 기록(원래 번호 순)과 닫힘.
+func (m *MemStore) RestoreState(nodeID string) (RestoreState, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	present := map[int64]bool{}
+	for _, r := range m.ledger.rows {
+		present[r.Seq] = true
+	}
+	var st RestoreState
+	for seq, rs := range m.ledger.restores {
+		if rs.node != nodeID {
+			continue
+		}
+		st.Records = append(st.Records, RestoreRecord{ObservationSeq: seq, ObservationKey: rs.observationKey, OriginalSeq: rs.originalSeq,
+			FirstAttemptID: rs.firstAttempt, LastAttemptID: rs.lastAttempt, RestoredAt: rs.restoredAt,
+			BeforeRetention: rs.beforeRetention, Pruned: !present[seq]})
+	}
+	sort.Slice(st.Records, func(i, j int) bool { return st.Records[i].OriginalSeq < st.Records[j].OriginalSeq })
+	if c, ok := m.ledger.closed[nodeID]; ok {
+		st.ClosedAt, st.ClosedReason = c.at, c.reason
+	}
+	return st, nil
+}
+
+// closeRestoresLocked — 정리가 지울 관측(gone) 가운데 보통 적재의 흔적이 있고 그 노드에 복원 기록이 있으면 노드를 닫는다.
+// 흔적 = 복원 기록이 없는 관측, 또는 복원한 시도 범위 밖의 적재 시도. 지우기 전에 부른다(계획 9.2).
+func (m *MemStore) closeRestoresLocked(node string, gone map[int64]bool, now time.Time) {
+	if _, ok := m.ledger.closed[node]; ok {
+		return
+	}
+	has := false
+	for _, rs := range m.ledger.restores {
+		if rs.node == node {
+			has = true
+			break
+		}
+	}
+	if !has {
+		return
+	}
+	normal := false
+	for seq := range gone {
+		if m.ledger.restores[seq] == nil {
+			normal = true
+		}
+	}
+	for _, a := range m.ledger.attempts {
+		if !gone[a.ObservationSeq] {
+			continue
+		}
+		if rs := m.ledger.restores[a.ObservationSeq]; rs == nil || a.ID < rs.firstAttempt || a.ID > rs.lastAttempt {
+			normal = true
+		}
+	}
+	if normal {
+		m.ledger.init()
+		m.ledger.closed[node] = memClosure{at: now, reason: closeReasonPruned}
+	}
 }

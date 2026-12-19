@@ -154,11 +154,14 @@ ALTER TABLE pqcota_retention_events ADD COLUMN IF NOT EXISTS load_attempts  INT 
 -- 복원한 관측(v0.28.0, pqcota#11). 보존본에서 되살린 관측 하나에 한 행이다. 보통 적재가 만든 관측에는 행이 없다.
 -- original_seq = 원래 이력의 관측 번호(노드마다 복원 순서를 이것으로 본다). first/last_attempt_id = 그 복원이 쓴
 -- 적재 시도의 범위(같은 관측을 다시 복원할 때의 비교와, 복원 뒤 보통 적재가 있었는지를 이것으로 본다).
+-- **감사 기록이다.** 보존 정리가 그 관측을 지워도 이 행은 남는다(관측 번호는 다시 쓰지 않으므로 행의 유무로 지워졌는지
+-- 안다). 그래서 관측을 가리키는 외래키를 두지 않는다. 순서·되돌림 근거는 이 행으로 본다(observation_key를 함께 적는다).
 -- 기존 표에 열을 더하지 않고 새 표로 둔다. 알려진 스키마 교착 꼴(같은 표에 인덱스 뒤 열 추가)을 늘리지 않으려는 것이다.
 CREATE TABLE IF NOT EXISTS pqcota_observation_restores (
     org              TEXT NOT NULL,
     observation_seq  BIGINT NOT NULL,
     node_id          TEXT NOT NULL,
+    observation_key  TEXT NOT NULL,
     original_seq     BIGINT NOT NULL,
     first_attempt_id BIGINT NOT NULL,
     last_attempt_id  BIGINT NOT NULL,
@@ -167,6 +170,15 @@ CREATE TABLE IF NOT EXISTS pqcota_observation_restores (
     PRIMARY KEY (org, observation_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_pqcota_restore_node ON pqcota_observation_restores(org, node_id, original_seq);
+-- 노드의 복원 닫힘(v0.28.0). 복원 기록이 있는 노드에서 보존 정리가 보통 적재의 흔적(복원 기록 없는 관측, 복원 범위
+-- 밖의 적재 시도)을 지울 때 한 행을 남긴다. 그 흔적이 지워져도 「복원 뒤 보통 적재가 있었다」가 남아 복원을 막는다.
+CREATE TABLE IF NOT EXISTS pqcota_restore_closures (
+    org       TEXT NOT NULL,
+    node_id   TEXT NOT NULL,
+    closed_at TIMESTAMPTZ NOT NULL,
+    reason    TEXT NOT NULL,
+    PRIMARY KEY (org, node_id)
+);
 `
 
 // PgStore — Postgres append-only 히스토리(§2.4⑥ 영속화, §1.2 원본 불변).

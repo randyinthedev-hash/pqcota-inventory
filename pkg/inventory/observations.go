@@ -54,6 +54,9 @@ func RenderObservations(node string, obs []history.Observation) string {
 		}
 		if !o.RestoredAt.IsZero() {
 			note = append(note, fmt.Sprintf("restored %s (observation %d of the original history)", ts(o.RestoredAt), o.OriginalSeq))
+			if o.RestoredBeforeRetention {
+				note = append(note, "older than a pruning cut")
+			}
 		}
 		fmt.Fprintf(&b, "  %-6d %-20s %-26s %-7d %-41s %-9d %s\n", o.Seq, ts(o.LoadedAt), o.SnapshotID, o.Sources, collected, o.Attempts, strings.Join(note, "; "))
 	}
@@ -72,6 +75,9 @@ func RenderObservation(o *history.Observation, sources []history.SourceResult, a
 		// 복원한 관측(v0.28.0): 시각과 검증 사실은 보존본에 적힌 그대로다. 복원은 서명을 다시 검증하지 않는다.
 		fmt.Fprintf(&b, "  restored %s from a kept copy — observation %d of the original history; the times and verification results\n", ts(o.RestoredAt), o.OriginalSeq)
 		b.WriteString("  below are as recorded there, not checked again\n")
+		if o.RestoredBeforeRetention {
+			b.WriteString("  it is older than a pruning cut on this node and was restored only because that was allowed; the next pruning may remove it again\n")
+		}
 	}
 	if o.ObservationKey == "" {
 		b.WriteString("  no source record: this observation was loaded before v0.21.0\n")

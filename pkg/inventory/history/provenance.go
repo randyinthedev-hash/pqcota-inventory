@@ -164,8 +164,9 @@ type Observation struct {
 	Attempts       int // 적재 시도 수
 
 	// 복원한 관측이면(v0.28.0, [ObservationRestorer]) 복원한 시각과 원래 이력의 관측 번호. 보통 적재 관측이면 zero·0이다.
-	RestoredAt  time.Time
-	OriginalSeq int64
+	RestoredAt              time.Time
+	OriginalSeq             int64
+	RestoredBeforeRetention bool // 정리 기록의 경계 이전이라 명시적으로 허용해 복원했다
 }
 
 // LoadAttempt — 적재 시도 하나.
@@ -381,7 +382,8 @@ type memLedger struct {
 	sources  map[string]*SourceResult // hash_rule \x00 hash
 	attempts []*LoadAttempt
 	attSeq   int64
-	restores map[int64]*memRestore // 관측 seq → 복원 기록(restore.go)
+	restores map[int64]*memRestore // 관측 seq → 복원 기록(restore.go). 정리가 관측을 지워도 남는다
+	closed   map[string]memClosure // 노드 → 복원 닫힘
 }
 
 func (l *memLedger) init() {
@@ -390,6 +392,9 @@ func (l *memLedger) init() {
 	}
 	if l.restores == nil {
 		l.restores = map[int64]*memRestore{}
+	}
+	if l.closed == nil {
+		l.closed = map[string]memClosure{}
 	}
 }
 
@@ -515,7 +520,7 @@ func (m *MemStore) Observations(nodeID string) ([]Observation, error) {
 			}
 		}
 		if rs := m.ledger.restores[r.Seq]; rs != nil {
-			o.RestoredAt, o.OriginalSeq = rs.restoredAt, rs.originalSeq
+			o.RestoredAt, o.OriginalSeq, o.RestoredBeforeRetention = rs.restoredAt, rs.originalSeq, rs.beforeRetention
 		}
 		out = append(out, o)
 	}
@@ -632,6 +637,7 @@ func (m *MemStore) pruneLedgerLocked(node string, dead map[string]bool, apply bo
 	if !apply {
 		return sources, links, attempts
 	}
+	m.closeRestoresLocked(node, gone, time.Now().UTC())
 	var rows []*memObservation
 	for _, r := range m.ledger.rows {
 		if gone[r.Seq] {
@@ -650,9 +656,6 @@ func (m *MemStore) pruneLedgerLocked(node string, dead map[string]bool, apply bo
 		}
 	}
 	m.ledger.attempts = atts
-	for seq := range gone {
-		delete(m.ledger.restores, seq)
-	}
 	for k := range m.ledger.sources {
 		if !keep[k] {
 			delete(m.ledger.sources, k)

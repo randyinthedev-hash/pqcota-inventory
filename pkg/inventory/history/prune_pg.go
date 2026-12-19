@@ -93,6 +93,12 @@ func (p *PgStore) pruneNode(ctx context.Context, node string, pol Policy, now ti
 	if err := srows.Err(); err != nil {
 		return nil, err
 	}
+	if apply {
+		// 복원 기록은 지우지 않는다(감사 정보). 보통 적재의 흔적을 지우면 노드를 닫는다(계획 9.2). 시도를 지우기 전이다.
+		if err := p.closeRestoresTx(ctx, tx, node, seqs); err != nil {
+			return nil, err
+		}
+	}
 	if np.SourceResults, np.SourceLinks, np.LoadAttempts, err = p.pruneLedgerTx(ctx, tx, seqs, apply); err != nil {
 		return nil, err
 	}

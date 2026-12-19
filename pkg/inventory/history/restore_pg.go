@@ -87,13 +87,34 @@ func (p *PgStore) restoreTx(ctx context.Context, tx pgx.Tx, in RestoreInput) (Re
 		return RestoreRef{}, err
 	}
 
-	// 7 노드 조건.
+	// 7 노드 조건. 순서·근거·시도 범위는 복원 기록으로 본다(관측이 정리로 지워져도 남는다, 계획 9.3).
+	var closedAt *time.Time
+	var reason string
+	err = tx.QueryRow(ctx, `SELECT closed_at, reason FROM pqcota_restore_closures WHERE org=$1 AND node_id=$2`, p.org, node).Scan(&closedAt, &reason)
+	switch {
+	case err == nil:
+		return RestoreRef{}, refuse("restoring is closed on node %s since %s: %s", node, closedAt.UTC().Format(time.RFC3339), reason)
+	case !errors.Is(err, pgx.ErrNoRows):
+		return RestoreRef{}, err
+	}
+	var prunedOrig int64
+	err = tx.QueryRow(ctx, `SELECT original_seq FROM pqcota_observation_restores WHERE org=$1 AND node_id=$2 AND observation_key=$3 LIMIT 1`,
+		p.org, node, in.ObservationKey).Scan(&prunedOrig)
+	switch {
+	case err == nil:
+		return RestoreRef{}, refuse("observation %d of node %s was restored and later removed by pruning", prunedOrig, node)
+	case !errors.Is(err, pgx.ErrNoRows):
+		return RestoreRef{}, err
+	}
 	var normal int64
 	var maxRestoredAttempt, lastOriginal int64
 	if err := tx.QueryRow(ctx, `
-		SELECT count(*) FILTER (WHERE r.observation_seq IS NULL), coalesce(max(r.last_attempt_id),0), coalesce(max(r.original_seq),0)
-		FROM pqcota_observations o LEFT JOIN pqcota_observation_restores r ON r.org=o.org AND r.observation_seq=o.seq
-		WHERE o.org=$1 AND o.node_id=$2`, p.org, node).Scan(&normal, &maxRestoredAttempt, &lastOriginal); err != nil {
+		SELECT count(*) FROM pqcota_observations o WHERE o.org=$1 AND o.node_id=$2
+		AND NOT EXISTS (SELECT 1 FROM pqcota_observation_restores r WHERE r.org=o.org AND r.observation_seq=o.seq)`, p.org, node).Scan(&normal); err != nil {
+		return RestoreRef{}, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(last_attempt_id),0), coalesce(max(original_seq),0)
+		FROM pqcota_observation_restores WHERE org=$1 AND node_id=$2`, p.org, node).Scan(&maxRestoredAttempt, &lastOriginal); err != nil {
 		return RestoreRef{}, err
 	}
 	if normal > 0 {
@@ -124,9 +145,8 @@ func (p *PgStore) restoreTx(ctx context.Context, tx pgx.Tx, in RestoreInput) (Re
 	}
 	if in.FromKey != "" {
 		var lastKey string
-		err := tx.QueryRow(ctx, `
-			SELECT coalesce(o.observation_key,'') FROM pqcota_observation_restores r JOIN pqcota_observations o ON o.org=r.org AND o.seq=r.observation_seq
-			WHERE r.org=$1 AND r.node_id=$2 ORDER BY r.original_seq DESC LIMIT 1`, p.org, node).Scan(&lastKey)
+		err := tx.QueryRow(ctx, `SELECT observation_key FROM pqcota_observation_restores
+			WHERE org=$1 AND node_id=$2 ORDER BY original_seq DESC LIMIT 1`, p.org, node).Scan(&lastKey)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return RestoreRef{}, err
 		}
@@ -234,9 +254,9 @@ func (p *PgStore) restoreTx(ctx context.Context, tx pgx.Tx, in RestoreInput) (Re
 		last = id
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO pqcota_observation_restores(org,observation_seq,node_id,original_seq,first_attempt_id,last_attempt_id,restored_at,before_retention)
-		 VALUES($1,$2,$3,$4,$5,$6,clock_timestamp(),$7)`,
-		p.org, seq, node, in.OriginalSeq, first, last, before); err != nil {
+		`INSERT INTO pqcota_observation_restores(org,observation_seq,node_id,observation_key,original_seq,first_attempt_id,last_attempt_id,restored_at,before_retention)
+		 VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp(),$8)`,
+		p.org, seq, node, in.ObservationKey, in.OriginalSeq, first, last, before); err != nil {
 		return RestoreRef{}, err
 	}
 	return RestoreRef{Seq: seq}, nil
@@ -298,3 +318,58 @@ func (p *PgStore) linksTx(ctx context.Context, tx pgx.Tx, seq int64) ([]string, 
 
 // allAttempts — attemptsIn의 범위 전체.
 const allAttempts = math.MaxInt64
+
+// RestoreState — ObservationRestorer.
+func (p *PgStore) RestoreState(nodeID string) (RestoreState, error) {
+	ctx := context.Background()
+	rows, err := p.pool.Query(ctx, `
+		SELECT r.observation_seq, r.observation_key, r.original_seq, r.first_attempt_id, r.last_attempt_id, r.restored_at, r.before_retention,
+		       NOT EXISTS (SELECT 1 FROM pqcota_observations o WHERE o.org=r.org AND o.seq=r.observation_seq)
+		FROM pqcota_observation_restores r WHERE r.org=$1 AND r.node_id=$2 ORDER BY r.original_seq`, p.org, nodeID)
+	if err != nil {
+		return RestoreState{}, err
+	}
+	defer rows.Close()
+	var st RestoreState
+	for rows.Next() {
+		var r RestoreRecord
+		if err := rows.Scan(&r.ObservationSeq, &r.ObservationKey, &r.OriginalSeq, &r.FirstAttemptID, &r.LastAttemptID,
+			&r.RestoredAt, &r.BeforeRetention, &r.Pruned); err != nil {
+			return RestoreState{}, err
+		}
+		r.RestoredAt = r.RestoredAt.UTC()
+		st.Records = append(st.Records, r)
+	}
+	if err := rows.Err(); err != nil {
+		return RestoreState{}, err
+	}
+	err = p.pool.QueryRow(ctx, `SELECT closed_at, reason FROM pqcota_restore_closures WHERE org=$1 AND node_id=$2`, p.org, nodeID).
+		Scan(&st.ClosedAt, &st.ClosedReason)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return RestoreState{}, err
+	}
+	st.ClosedAt = st.ClosedAt.UTC()
+	if st.ClosedReason == "" {
+		st.ClosedAt = time.Time{}
+	}
+	return st, nil
+}
+
+// closeRestoresTx — 정리가 지울 관측(seqs) 가운데 보통 적재의 흔적이 있고 그 노드에 복원 기록이 있으면 노드를 닫는다
+// ([MemStore.closeRestoresLocked]와 같은 규칙). 흔적 = 복원 기록이 없는 관측, 또는 복원한 시도 범위 밖의 적재 시도.
+func (p *PgStore) closeRestoresTx(ctx context.Context, tx pgx.Tx, node string, seqs []int64) error {
+	if len(seqs) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO pqcota_restore_closures(org,node_id,closed_at,reason)
+		SELECT $1, $2, clock_timestamp(), $4
+		WHERE EXISTS (SELECT 1 FROM pqcota_observation_restores WHERE org=$1 AND node_id=$2)
+		  AND (EXISTS (SELECT 1 FROM pqcota_observations o WHERE o.org=$1 AND o.seq = ANY($3)
+		               AND NOT EXISTS (SELECT 1 FROM pqcota_observation_restores r WHERE r.org=o.org AND r.observation_seq=o.seq))
+		    OR EXISTS (SELECT 1 FROM pqcota_load_attempts a WHERE a.org=$1 AND a.observation_seq = ANY($3)
+		               AND NOT EXISTS (SELECT 1 FROM pqcota_observation_restores r WHERE r.org=a.org AND r.observation_seq=a.observation_seq
+		                               AND a.id BETWEEN r.first_attempt_id AND r.last_attempt_id)))
+		ON CONFLICT (org,node_id) DO NOTHING`, p.org, node, seqs, closeReasonPruned)
+	return err
+}

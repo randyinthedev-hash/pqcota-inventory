@@ -35,10 +35,20 @@ func TestRenderRestoredObservation(t *testing.T) {
 	if !strings.Contains(one, "restored 2026-12-19T12:00:00Z from a kept copy — observation 41 of the original history") {
 		t.Errorf("detail has no restore line:\n%s", one)
 	}
+	if strings.Contains(one, "older than a pruning cut") || strings.Contains(list, "older than a pruning cut") {
+		t.Errorf("a restore that was not before a pruning cut is marked as one:\n%s\n%s", list, one)
+	}
 	if !strings.Contains(one, "#7 2026-12-17T12:00:00Z created this observation (recorded before the restore)") {
 		t.Errorf("the restored attempt is not marked:\n%s", one)
 	}
 	if strings.Contains(one, "returned this observation (recorded before the restore)") {
 		t.Errorf("an attempt after the restore is marked as restored:\n%s", one)
+	}
+	o.RestoredBeforeRetention = true
+	if l := inventory.RenderObservations("n1", []history.Observation{o}); !strings.Contains(l, "; older than a pruning cut") {
+		t.Errorf("list has no pruning-cut mark:\n%s", l)
+	}
+	if d := inventory.RenderObservation(&o, nil, nil); !strings.Contains(d, "older than a pruning cut on this node") {
+		t.Errorf("detail has no pruning-cut line:\n%s", d)
 	}
 }

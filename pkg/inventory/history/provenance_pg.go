@@ -251,7 +251,7 @@ func (p *PgStore) observationsWhere(cond string, arg any) ([]Observation, error)
 		       (SELECT max(r.collected_at) FROM pqcota_observation_sources l JOIN pqcota_source_results r
 		          ON r.org=l.org AND r.hash_rule=l.hash_rule AND r.result_hash=l.result_hash WHERE l.org=o.org AND l.observation_seq=o.seq),
 		       (SELECT count(*) FROM pqcota_load_attempts a WHERE a.org=o.org AND a.observation_seq=o.seq),
-		       rs.restored_at, coalesce(rs.original_seq,0)
+		       rs.restored_at, coalesce(rs.original_seq,0), coalesce(rs.before_retention,false)
 		FROM pqcota_observations o LEFT JOIN pqcota_observation_restores rs ON rs.org=o.org AND rs.observation_seq=o.seq
 		WHERE o.org=$1 AND `+cond+` ORDER BY o.seq`, p.org, arg)
 	if err != nil {
@@ -263,7 +263,7 @@ func (p *PgStore) observationsWhere(cond string, arg any) ([]Observation, error)
 		var o Observation
 		var lo, hi, restored *time.Time
 		if err := rows.Scan(&o.Seq, &o.NodeID, &o.SnapshotID, &o.RulesetVersion, &o.LoadedAt,
-			&o.ObservationKey, &o.ProcessingKey, &o.ReprocessOf, &o.Sources, &lo, &hi, &o.Attempts, &restored, &o.OriginalSeq); err != nil {
+			&o.ObservationKey, &o.ProcessingKey, &o.ReprocessOf, &o.Sources, &lo, &hi, &o.Attempts, &restored, &o.OriginalSeq, &o.RestoredBeforeRetention); err != nil {
 			return nil, err
 		}
 		if restored != nil {
@@ -415,7 +415,6 @@ func (p *PgStore) pruneLedgerTx(ctx context.Context, tx pgx.Tx, seqs []int64, ap
 		`DELETE FROM pqcota_load_attempts WHERE org=$1 AND observation_seq = ANY($2)`,
 		`DELETE FROM pqcota_observation_sources WHERE org=$1 AND observation_seq = ANY($2)`,
 		`UPDATE pqcota_observations SET reprocess_of=NULL WHERE org=$1 AND reprocess_of = ANY($2)`,
-		`DELETE FROM pqcota_observation_restores WHERE org=$1 AND observation_seq = ANY($2)`,
 	} {
 		if _, err = tx.Exec(ctx, q, p.org, seqs); err != nil {
 			return
