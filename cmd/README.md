@@ -4,7 +4,7 @@ English · [한국어](README.ko.md)
 
 The CLIs (Go binaries) of the inventory stage. They **load into the center** what the collectors observed, and **read back**, read-only, what has accumulated. They are sorted into five categories.
 
-**Every command prints its version with `--version` (or `-version`) given alone**, for example `pqcota-ingest v0.26.0 (go1.26.12 linux/amd64)`, and does nothing else. A build that is not a release says `not a release build`. The source commit is in the release manifest, not in this line. Given together with other arguments, `--version` is read like any other argument.
+**Every command prints its version with `--version` (or `-version`) given alone**, for example `pqcota-ingest v0.26.1 (go1.26.12 linux/amd64)`, and does nothing else. A build that is not a release says `not a release build`. The source commit is in the release manifest, not in this line. Given together with other arguments, `--version` is read like any other argument.
 
 ## Setting up the database
 
@@ -89,6 +89,17 @@ pqcota-ingest -verify-keys <results-dir>
 > and then the screen printed success while the data vanished with the process. Giving a DSN is a request for persistence.
 
 **Loading the same results again does not make a new observation** (from v0.21.0). Every load stores each node's results as **source results**: their SHA-256 over the signed content (`pqcota-result-canonical/v2` from v0.26.1, `pqcota-result-canonical/v1` before; the signature itself is not part of it), the collector, the time in the result (`collected_at`) and the first copy received. Source results stored before v0.26.1 keep their v1 hash; loading the same result again returns that row. A node's results in one load are one observation; the same result appearing twice in the folder counts once. When the same set of results is loaded again under the same ruleset and asset scope, the existing observation is returned: the summary says `reused: N node(s)`, nothing new is stored, and the node's current snapshot does not move. Every load attempt is still recorded, with what was checked for each result: the signature received, whether and how it was verified, and the fingerprint of the key that matched (never the key). Loading the same results under another ruleset or asset scope makes a new observation marked as a reprocessing of the first. `pqcota-inventory -observations` and `-observation` show them.
+
+**Signatures come in two forms** (from v0.26.1). Collectors of v0.26.1 sign a form in which every field carries its length, and the signature starts with `ed25519-c2:`. A signature from an earlier collector starts with `ed25519:` and is still checked, but only when the result's signed bytes can be read back in one way only. A result that does not meet this is refused with the field named, for example `the v1 signed form of this result is ambiguous: envelope.machine.ips[0] is empty`. Collect it again with a v0.26.1 collector. A result from an unmodified collector is refused only when one of its values contains a character the old form cannot carry unambiguously:
+- `>` in the node ID of a connection, or `@` in the node ID of its peer;
+- `/` in the address, group, cipher or application kind of a connection;
+- a line break, or a NUL character, in any field of a connection; a NUL character in the envelope, the format strings, the CBOM or the completeness note;
+- `|` or a NUL character in a machine identity field, and `,` or an empty entry in its IP list;
+- a timestamp that is not valid, or exactly 1970-01-01T00:00:00Z.
+
+`-verify-keys` shows which form each result was signed in (`v2`, `v1`, `no`) and gives this reason in its verdict.
+
+**A source result kept before v0.26.1 is reused only when it is the same result.** If a received result matches a kept row by its hash (the v2 hash, or the v1 hash of a row stored before v0.26.1), the stored copy and the received result are compared in the v2 form first. If they differ, nothing is written for that node, none of its results in this load. The other nodes are still loaded. After the node's changes are rolled back, a refusal entry of kind `source-conflict` is kept with the v2 hash and its rule. The command exits with status 1, and standard error names the node, the hash rule and hash, and when the stored copy was first kept. If the refusal entry could not be written, standard error says that as well.
 
 The result of an unregistered node is refused and not stored; a **refusal entry** (node, collector, reason, content hash) is kept, in the database if one is configured.
 
