@@ -199,6 +199,45 @@ func ObservationKey(sourcesKey, processingKey string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte("pqcota-observation/v1\n"+sourcesKey+"\x00"+processingKey)))
 }
 
+// ReturnObservationKey — 처리 전환 키(v0.27.0). 같은 원천 결과 묶음을 예전에 쓴 처리 조건으로 **되돌려** 처리할 때
+// 쓴다(X → Y → X의 마지막 X). 기본 키(base)는 첫 X의 관측이 이미 갖고 있으므로, 「노드의 가장 최근 관측 fromSeq에서
+// 이 조건으로 전환」을 키에 넣어 새 관측을 허용한다. 같은 전환을 동시에 하면 같은 키가 되어 유일 인덱스가 하나로 모은다.
+func ReturnObservationKey(base string, fromSeq int64) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("pqcota-observation-return/v1\n%s\x00%d", base, fromSeq))))
+}
+
+// observationHead — 노드의 가장 최근 관측(seq 최대). 출처 없이 쓴 옛 행이면 키·묶음·조건이 비어 있다.
+type observationHead struct {
+	seq                                       int64
+	observationKey, sourcesKey, processingKey string
+}
+
+// planObservationKey — 이번 적재가 쓸 관측 키. 이 키의 관측이 있으면 재사용하고, 없으면 이 키로 새 관측을 만든다.
+// 저장소 두 곳이 같은 규칙을 쓴다(노드 잠금·뮤텍스 안에서 부른다).
+//
+//  1. 가장 최근 관측이 같은 묶음·같은 조건이다 → 그 관측의 키(재사용). 같은 조건의 반복, 먼저 끝난 동시 적재를 뒤따르는 적재.
+//  2. 가장 최근 관측이 같은 묶음인데 조건만 다르다(처리 전환) → 기본 키의 관측이 없으면 기본 키, 있으면(되돌아온 조건)
+//     [ReturnObservationKey]. 그래서 마지막 X가 새 관측이 되고 현재 스냅샷이 X의 판정으로 돌아온다.
+//  3. 그 밖(관측 없음, 다른 묶음, 출처 없는 옛 행) → 기본 키. 다른 옛 결과를 다시 보내면 그 결과의 관측을 재사용하고
+//     현재 스냅샷은 그대로다(v0.21.0 P7).
+//
+// 1·3과 2의 첫 전환은 v0.21.0부터의 키와 같다. v0.26.1까지는 2에서도 기본 키를 써서, 되돌아온 조건이 첫 관측을
+// 재사용하고 현재 스냅샷이 직전 조건의 판정으로 남았다.
+func planObservationKey(head *observationHead, sourcesKey, processingKey string, exists func(key string) (bool, error)) (string, error) {
+	base := ObservationKey(sourcesKey, processingKey)
+	if head == nil || head.sourcesKey == "" || head.sourcesKey != sourcesKey {
+		return base, nil
+	}
+	if head.processingKey == processingKey {
+		return head.observationKey, nil
+	}
+	had, err := exists(base)
+	if err != nil || !had {
+		return base, err
+	}
+	return ReturnObservationKey(base, head.seq), nil
+}
+
 // NormalizeSources — 받은 결과들을 (hash_rule, hash)로 중복 없이 모으고 정렬한다. 정규화와 관측 키가 이 같은 목록을
 // 쓴다. 같은 결과가 여러 번 있으면 원천 결과는 처음 것(최초 수신본)을 남기되, **받은 꼴(Receipt)은 모두 모은다** —
 // 같은 서명·검증 사실이면 Copies를 더하고, 다르면 따로 둔다. Receipt는 정렬하므로 입력 순서와 무관하다.
@@ -352,7 +391,21 @@ func (m *MemStore) AppendObservation(s *Snapshot, in ObservationInput) (Observat
 	in.Sources = resolved
 	now := time.Now().UTC()
 	skey := SourcesKey(in.Sources)
-	okey := ObservationKey(skey, in.ProcessingKey)
+	var head *observationHead
+	for i := len(m.ledger.rows) - 1; i >= 0; i-- {
+		if r := m.ledger.rows[i]; r.NodeID == s.NodeID {
+			head = &observationHead{seq: r.Seq, observationKey: r.ObservationKey, sourcesKey: r.sourcesKey, processingKey: r.ProcessingKey}
+			break
+		}
+	}
+	okey, _ := planObservationKey(head, skey, in.ProcessingKey, func(k string) (bool, error) {
+		for _, r := range m.ledger.rows {
+			if r.NodeID == s.NodeID && r.ObservationKey == k {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
 
 	for _, r := range m.ledger.rows {
 		if r.NodeID == s.NodeID && r.ObservationKey == okey {

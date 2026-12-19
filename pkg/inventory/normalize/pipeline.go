@@ -85,7 +85,7 @@ func NormalizeObserved(snapshotID, nodeID, rulesetVersion string, store history.
 	if err != nil {
 		return nil, history.ObservationRef{}, err
 	}
-	in.ProcessingKey = ProcessingKey(rulesetVersion, policy)
+	in.ProcessingKey = ProcessingKey(rulesetVersion, nodeID, policy)
 	if rec, ok := store.(history.ObservationRecorder); ok {
 		ref, err := rec.AppendObservation(snap, in)
 		return snap, ref, err
@@ -98,16 +98,25 @@ func NormalizeObserved(snapshotID, nodeID, rulesetVersion string, store history.
 	return snap, history.ObservationRef{}, nil
 }
 
-// ProcessingKey — 정규화 결과를 바꾸는 입력(처리 조건)의 요약: 규칙 판과 자산 스코프 정책. 정책은 판정에 쓰는 칸만
-// 순서대로 넣는다(Note는 판정에 영향이 없어 뺀다). 정책이 없거나 규칙이 없으면 「none」이다.
-func ProcessingKey(rulesetVersion string, policy *scope.AssetPolicy) string {
+// ProcessingKey — 노드 nodeID의 정규화 결과를 바꾸는 입력(처리 조건)의 요약: 규칙 판과 자산 스코프 정책. 정책은
+// **그 노드에 적용되는 규칙만**([scope.AssetPolicy.ForNode]) 원래 순서로, 판정에 쓰는 칸만 넣는다(Note는 판정에
+// 영향이 없어 뺀다). 적용되는 규칙이 없으면 「none」이다 — 정책이 없을 때와 같다.
+//
+// 노드 조건이 없는 규칙은 v0.26.1까지와 같은 바이트를 쓴다. 그래서 노드 조건이 없는 정책의 지문은 그대로이고, 다른
+// 노드의 규칙을 더하거나 고치거나 지워도 이 노드의 지문은 바뀌지 않는다(같은 결과의 재적재는 기존 관측을 돌려준다).
+func ProcessingKey(rulesetVersion, nodeID string, policy *scope.AssetPolicy) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "pqcota-processing/v1\nruleset=%s\n", rulesetVersion)
-	if policy == nil || len(policy.Rules) == 0 {
+	rules := policy.ForNode(nodeID)
+	if len(rules) == 0 {
 		h.Write([]byte("assetpolicy=none\n"))
 	} else {
-		for _, r := range policy.Rules {
-			fmt.Fprintf(h, "rule exclude=%t runtime=%q lib=%q app=%q\n", r.Exclude, r.Runtime, r.Lib, r.AppKey)
+		for _, r := range rules {
+			fmt.Fprintf(h, "rule exclude=%t runtime=%q lib=%q app=%q", r.Exclude, r.Runtime, r.Lib, r.AppKey)
+			if r.Node != "" {
+				fmt.Fprintf(h, " node=%q", r.Node)
+			}
+			h.Write([]byte("\n"))
 		}
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
@@ -186,7 +195,7 @@ func build(results []*discoveryv1.CollectionResult, snapshotID, nodeID, rulesetV
 
 	// 자산 스코프 게이트 — 노드 게이트(§1.4)를 자산 단위로 넓힌 것. 사용자가 선언한
 	// 관리 대상만 남기고, 뺀 수는 고지용으로 보존한다.
-	kept, excluded := policy.Apply(findings)
+	kept, excluded := policy.Apply(nodeID, findings)
 
 	return &history.Snapshot{
 		ID:              snapshotID,

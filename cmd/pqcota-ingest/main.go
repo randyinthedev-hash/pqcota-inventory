@@ -42,6 +42,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,7 +61,7 @@ import (
 func main() {
 	version.ExitIfRequested(os.Args[1:]) // 단독 --version·-version만 처리한다. 섞인 호출은 아래 규칙대로
 	scopeAssets := flag.String("scope-assets", "",
-		"asset scope policy CSV — what stays managed within a node (action,runtime,lib,app_key,note)")
+		"asset scope policy CSV — what stays managed within a node (action,runtime,lib,app_key,note[,node])")
 	verifyKeys := flag.Bool("verify-keys", false,
 		"migration check: for each result print collector_id, signed or not, the fingerprint of the matching key and the verdict — stores nothing")
 	flag.Parse()
@@ -91,6 +93,14 @@ func main() {
 		}
 	}
 	requireSig := os.Getenv("PQCOTA_REQUIRE_SIGNATURE") == "1"
+
+	// 자산 스코프 — 노드는 등재됐어도 그 안의 자산 중 관리 대상만 남긴다(§1.4를 자산 단위로).
+	// 저장소를 열기 전에 읽는다. 틀린 정책 파일이면 아무것도 쓰지 않고 멈춘다.
+	assetPolicy, err := loadAssetPolicy(*scopeAssets)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 
 	var master *scope.Master
 	if len(args) > 1 {
@@ -140,13 +150,6 @@ func main() {
 	// 밀리초까지 — 스냅샷 id(prefix+":"+node)는 -snapshot·-diff가 쓰는 사용자 손잡이라
 	// 유일해야 한다. 초 단위면 같은 초에 두 번 적재할 때 id가 충돌한다.
 	prefix := "ingest-" + time.Now().UTC().Format("20060102T150405.000Z")
-	// 자산 스코프 — 노드는 등재됐어도 그 안의 자산 중 관리 대상만 남긴다(§1.4를 자산 단위로).
-	assetPolicy, err := loadAssetPolicy(*scopeAssets)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-
 	opts := ingest.IngestOptions{
 		Master: master, VerifySig: verifySig, VerifyCollector: verifyCollector, SnapshotPrefix: prefix,
 		RulesetVersion: normalize.RulesetVersion, Store: store, AssetPolicy: assetPolicy,
@@ -208,6 +211,11 @@ func main() {
 	if rep.ExcludedByScope > 0 {
 		// 제외는 "없음"이 아니다 — 몇 건을 왜 뺐는지 반드시 밝힌다(§2.6).
 		fmt.Printf("asset scope: %d excluded as out of scope (observed, but not ingested)\n", rep.ExcludedByScope)
+	}
+	// 노드 조건이 이번 적재에 없는 노드를 가리키면 알린다(오타를 잡기 위해). 일부 노드만 적재하는 운영에서는
+	// 늘 나올 수 있으므로 안내일 뿐이고, 종료 코드는 바꾸지 않는다.
+	for _, n := range absentScopeNodes(assetPolicy, results) {
+		fmt.Printf("note: %s\n", n)
 	}
 
 	for _, node := range rep.Nodes {
@@ -276,6 +284,39 @@ func readScope(path string) ([]string, error) {
 		ids = append(ids, line)
 	}
 	return ids, sc.Err()
+}
+
+// absentScopeNodes — 노드 조건이 가리키는데 이번 입력 결과의 target_node_id에 없는 노드를 규칙 번호와 함께 적는다.
+// 노드 ID 순서로 정렬한다.
+func absentScopeNodes(p *scope.AssetPolicy, results []*discoveryv1.CollectionResult) []string {
+	named := p.NamedNodes()
+	if len(named) == 0 {
+		return nil
+	}
+	present := map[string]bool{}
+	for _, r := range results {
+		present[r.GetEnvelope().GetTargetNodeId()] = true
+	}
+	var nodes []string
+	for n := range named {
+		if !present[n] {
+			nodes = append(nodes, n)
+		}
+	}
+	sort.Strings(nodes)
+	var out []string
+	for _, n := range nodes {
+		rows := make([]string, len(named[n]))
+		for i, r := range named[n] {
+			rows[i] = strconv.Itoa(r)
+		}
+		subject := "rule " + rows[0] + " names"
+		if len(rows) > 1 {
+			subject = "rules " + strings.Join(rows, ", ") + " name"
+		}
+		out = append(out, fmt.Sprintf("asset scope %s node %q, which is not in this load — it decided nothing here", subject, n))
+	}
+	return out
 }
 
 // loadAssetPolicy — 자산 스코프 정책 CSV를 읽는다. 경로가 비면 nil(전부 관리 대상).

@@ -41,7 +41,7 @@ func (p *PgStore) AppendObservation(s *Snapshot, in ObservationInput) (Observati
 			return ObservationRef{}, err
 		}
 	}
-	in, _, okey, err := p.resolveTx(ctx, tx, in)
+	in, _, okey, err := p.resolveTx(ctx, tx, s.NodeID, in)
 	if err != nil {
 		return ObservationRef{}, err
 	}
@@ -55,8 +55,9 @@ func (p *PgStore) AppendObservation(s *Snapshot, in ObservationInput) (Observati
 	return ref, tx.Commit(ctx)
 }
 
-// resolveTx — 잠금을 잡은 트랜잭션에서 받은 결과를 저장된 행에 맞추고([resolveAliases]) 묶음 요약·관측 키를 낸다.
-func (p *PgStore) resolveTx(ctx context.Context, tx pgx.Tx, in ObservationInput) (ObservationInput, string, string, error) {
+// resolveTx — 잠금을 잡은 트랜잭션에서 받은 결과를 저장된 행에 맞추고([resolveAliases]) 묶음 요약과 이번 적재가 쓸
+// 관측 키([planObservationKey])를 낸다.
+func (p *PgStore) resolveTx(ctx context.Context, tx pgx.Tx, nodeID string, in ObservationInput) (ObservationInput, string, string, error) {
 	resolved, err := resolveAliases(in.Sources, func(rule, hash string) (*SourceResult, error) {
 		return p.sourceResult(ctx, tx, rule, hash)
 	})
@@ -65,7 +66,28 @@ func (p *PgStore) resolveTx(ctx context.Context, tx pgx.Tx, in ObservationInput)
 	}
 	in.Sources = resolved
 	skey := SourcesKey(in.Sources)
-	return in, skey, ObservationKey(skey, in.ProcessingKey), nil
+	var head *observationHead
+	var h observationHead
+	err = tx.QueryRow(ctx,
+		`SELECT seq, coalesce(observation_key,''), coalesce(sources_key,''), coalesce(processing_key,'')
+		 FROM pqcota_observations WHERE org=$1 AND node_id=$2 ORDER BY seq DESC LIMIT 1`,
+		p.org, nodeID).Scan(&h.seq, &h.observationKey, &h.sourcesKey, &h.processingKey)
+	switch {
+	case err == nil:
+		head = &h
+	case !errors.Is(err, pgx.ErrNoRows):
+		return in, "", "", err
+	}
+	key, err := planObservationKey(head, skey, in.ProcessingKey, func(k string) (bool, error) {
+		var one int
+		err := tx.QueryRow(ctx, `SELECT 1 FROM pqcota_observations WHERE org=$1 AND node_id=$2 AND observation_key=$3`,
+			p.org, nodeID, k).Scan(&one)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+	return in, skey, key, err
 }
 
 // appendObservationTx — 한 트랜잭션의 시도. 같은 관측 키가 유일 인덱스에 걸리면 롤백하고 errObservationExists다.
@@ -80,7 +102,7 @@ func (p *PgStore) appendObservationTx(ctx context.Context, s *Snapshot, in Obser
 			return ObservationRef{}, err
 		}
 	}
-	in, skey, okey, err := p.resolveTx(ctx, tx, in)
+	in, skey, okey, err := p.resolveTx(ctx, tx, s.NodeID, in)
 	if err != nil {
 		return ObservationRef{}, err // 충돌이면 롤백한다 — 그 노드의 원천 결과·스냅샷·관측 어느 것도 쓰지 않는다
 	}

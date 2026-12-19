@@ -88,7 +88,7 @@ pqcota-ingest -verify-keys <results-dir>
 > **If `PQCOTA_DSN` is given but the store cannot be opened, it stops.** v0.1.x fell back to in-memory and carried on,
 > and then the screen printed success while the data vanished with the process. Giving a DSN is a request for persistence.
 
-**Loading the same results again does not make a new observation** (from v0.21.0). Every load stores each node's results as **source results**: their SHA-256 over the signed content (`pqcota-result-canonical/v2` from v0.26.1, `pqcota-result-canonical/v1` before; the signature itself is not part of it), the collector, the time in the result (`collected_at`) and the first copy received. Source results stored before v0.26.1 keep their v1 hash; loading the same result again returns that row. A node's results in one load are one observation; the same result appearing twice in the folder counts once. When the same set of results is loaded again under the same ruleset and asset scope, the existing observation is returned: the summary says `reused: N node(s)`, nothing new is stored, and the node's current snapshot does not move. Every load attempt is still recorded, with what was checked for each result: the signature received, whether and how it was verified, and the fingerprint of the key that matched (never the key). Loading the same results under another ruleset or asset scope makes a new observation marked as a reprocessing of the first. `pqcota-inventory -observations` and `-observation` show them.
+**Loading the same results again does not make a new observation** (from v0.21.0). Every load stores each node's results as **source results**: their SHA-256 over the signed content (`pqcota-result-canonical/v2` from v0.26.1, `pqcota-result-canonical/v1` before; the signature itself is not part of it), the collector, the time in the result (`collected_at`) and the first copy received. Source results stored before v0.26.1 keep their v1 hash; loading the same result again returns that row. A node's results in one load are one observation; the same result appearing twice in the folder counts once. When the same set of results is loaded again under the same ruleset and asset scope, the existing observation is returned: the summary says `reused: N node(s)`, nothing new is stored, and the node's current snapshot does not move. Every load attempt is still recorded, with what was checked for each result: the signature received, whether and how it was verified, and the fingerprint of the key that matched (never the key). Loading the same results under another ruleset or asset scope makes a new observation marked as a reprocessing of the first. Going back to a ruleset or asset scope used before (X, then Y, then X again) also makes a new observation, so the node's current snapshot follows the conditions of the last load (from v0.27.0; up to v0.26.1 the last load returned the first X observation and the current snapshot stayed at Y). Resending an older set of results after a newer one still returns its observation and leaves the current snapshot where it is. `pqcota-inventory -observations` and `-observation` show them.
 
 **Signatures come in two forms** (from v0.26.1). Collectors of v0.26.1 sign a form in which every field carries its length, and the signature starts with `ed25519-c2:`. A signature from an earlier collector starts with `ed25519:` and is still checked, but only when the result's signed bytes can be read back in one way only. A result that does not meet this is refused with the field named, for example `the v1 signed form of this result is ambiguous: envelope.machine.ips[0] is empty`. Collect it again with a v0.26.1 collector. A result from an unmodified collector is refused only when one of its values contains a character the old form cannot carry unambiguously:
 - `>` in the node ID of a connection, or `@` in the node ID of its peer;
@@ -151,16 +151,23 @@ blank that shows as `@?` on the query screen. The operator fills that blank with
 
 Registering a node does not make **everything observed inside it** a managed target. If the system's default libraries, or a runtime that a package pulled in, get mixed in, the inventory drowns in noise. **The user declares** what to keep watching, and the tool enforces it.
 
+> **Upgrade every `pqcota-ingest` that reads the policy file before you add a `node` column** (from v0.27.0). An ingest of v0.26.1 or earlier ignores the sixth column, so it applies a rule meant for one node to **every node**: an `exclude` written for one node removes that asset everywhere.
+
 ```csv
-action,runtime,lib,app_key,note
-exclude,*,*,/usr/bin/python*,the package's python runtime — not a managed target
-exclude,openssl,libcrypto.so.*,*,exclude this whole family
-include,openssl,libcrypto.so.3,/opt/apps/payment-gw,an exception for the payment gateway only
+action,runtime,lib,app_key,note,node
+exclude,*,*,/usr/bin/python*,the package's python runtime — not a managed target,
+exclude,openssl,libcrypto.so.*,*,exclude this whole family,
+include,openssl,libcrypto.so.3,/opt/apps/payment-gw,an exception for the payment gateway only,
+exclude,openssl,libcrypto*,,"OS package, managed by the OS",pay-db
 ```
 
-- An empty cell and `*` both mean "all". Patterns are globs. With no rules, **everything is managed** (included by default).
-- The decision: included by default → removed by `exclude` → put back by `include`. **`include` beats `exclude`**, so you can write "remove this whole family but keep this one".
+- An empty cell and `*` both mean "all" in `runtime`, `lib` and `app_key`. Patterns are globs. With no rules, **everything is managed** (included by default).
+- **The last rule that matches decides.** Every asset starts as managed; the rules are read top to bottom, and each rule that matches sets it to excluded (`exclude`) or managed (`include`). So an `include` placed **after** an `exclude` keeps one asset of an excluded family, and an `exclude` placed after an `include` wins over it.
 - A shared `.so` has several apps using it, so a rule applies if **even one of them matches**.
+- **`node` limits a rule to one node** (from v0.27.0). The value is compared, exactly, with the node ID of the snapshot (the `target_node_id` of the results, the ID that `-history` shows). It is not a pattern: **only an empty cell means every node**, and `*` is the literal node ID `*`. To name several nodes, write one rule per node. The last line above excludes `libcrypto` on `pay-db` only; the same library stays managed on every other node. Its order with the other rules counts as for any rule.
+- **The `node` column is read only when the header names it.** A file with the header `action,runtime,lib,app_key,note`, or with no header, has five columns. A value beyond the columns of the file, or a header with other names or another order, stops the load before anything is stored, with the row and column. A note that contains a comma must be in double quotes; earlier versions dropped what followed the comma.
+- When a rule names a node that has no result in this load, the summary prints a `note:` line (to catch a typo). It changes nothing else, and the exit status stays the same.
+- Changing a rule for one node reprocesses only that node. The other nodes, loaded again with the same results, return their existing observation (`reused`).
 - **Excluded is not "absent".** The load summary and the inventory view announce how many were removed. If things vanished without notice, the inventory would be lying that "there is no such asset".
 
 ## ② CBOM intake: import results produced by an external tool
