@@ -327,9 +327,17 @@ func libraryComponent(f *discoveryv1.Finding) (component, bool) {
 		p = appendNZ(p, "pqcota:jca.registration_mode", enumName(j.GetRegistrationMode().String(), "JCA_REGISTRATION_MODE_"))
 		p = appendNZ(p, "pqcota:jca.app_key_kind", j.GetAppKeyKind())
 		p = appendNZ(p, "pqcota:jca.observation_scope", j.GetObservationScope())
+		if ps := j.GetProviders(); len(ps) > 0 {
+			p = append(p, property{"pqcota:jca.providers", mustJSON(jcaProvidersJSON(ps))})
+		}
+		p = appendNZ(p, "pqcota:jca.providers_summary", j.GetProvidersSummary())
 		for _, in := range j.GetInstances() {
 			p = append(p, property{"pqcota:jca.instance", fmt.Sprintf("variant=%s; jvms=%d; chain_observed=%t; providers=%s",
 				in.GetVariantKey(), in.GetCount(), in.GetChainObserved(), strings.Join(in.GetProviderSet(), ","))})
+			// pqcota#12: 같은 변형의 두 JDK 출처와 프로바이더 구조. 옛 수집기의 변형(새 칸이 모두 비었다)에는 내지 않는다.
+			if in.GetJdkRuntime() != nil || in.GetJdkRelease() != nil || len(in.GetProviders()) > 0 {
+				p = append(p, property{"pqcota:jca.instance.detail", mustJSON(instanceDetailJSON(in))})
+			}
 		}
 	case f.GetCng() != nil:
 		c.Name = "windows-cng"
@@ -581,4 +589,71 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// ── pqcota#12 JSON 속성 ─────────────────────────────────────────────────────────────
+// 필드 이름은 수집기가 `pqcota:jca.instances`에 쓰는 것과 같다(계약 README의 속성 표).
+
+type jdkJSON struct {
+	Vendor         string `json:"vendor"`
+	VendorVersion  string `json:"vendorVersion"`
+	Version        string `json:"version"`
+	RuntimeVersion string `json:"runtimeVersion"`
+}
+
+type providerJSON struct {
+	Name          string   `json:"name"`
+	Version       string   `json:"version"`
+	VersionMethod string   `json:"versionMethod"`
+	ClassName     string   `json:"className"`
+	ServicesSeen  bool     `json:"servicesSeen"`
+	PqcServices   []string `json:"pqcServices"`
+}
+
+func jdkOf(j *discoveryv1.JdkIdentity) *jdkJSON {
+	if j == nil {
+		return nil
+	}
+	return &jdkJSON{j.GetVendor(), j.GetVendorVersion(), j.GetVersion(), j.GetRuntimeVersion()}
+}
+
+func jcaProvidersJSON(ps []*discoveryv1.JcaProvider) []providerJSON {
+	out := make([]providerJSON, 0, len(ps))
+	for _, x := range ps {
+		m := ""
+		switch x.GetVersionMethod() {
+		case discoveryv1.JcaVersionMethod_JCA_VERSION_METHOD_VERSION_STR:
+			m = "str"
+		case discoveryv1.JcaVersionMethod_JCA_VERSION_METHOD_VERSION_DOUBLE:
+			m = "double"
+		}
+		svc := x.GetPqcServices()
+		if svc == nil {
+			svc = []string{}
+		}
+		out = append(out, providerJSON{x.GetName(), x.GetVersion(), m, x.GetClassName(), x.GetServicesSeen(), svc})
+	}
+	return out
+}
+
+func instanceDetailJSON(in *discoveryv1.JcaInstance) any {
+	mm := in.GetJdkMismatch()
+	if mm == nil {
+		mm = []string{}
+	}
+	return struct {
+		VariantKey  string         `json:"variantKey"`
+		JdkRuntime  *jdkJSON       `json:"jdkRuntime"`
+		JdkRelease  *jdkJSON       `json:"jdkRelease"`
+		JdkMismatch []string       `json:"jdkMismatch"`
+		Providers   []providerJSON `json:"providers"`
+	}{in.GetVariantKey(), jdkOf(in.GetJdkRuntime()), jdkOf(in.GetJdkRelease()), mm, jcaProvidersJSON(in.GetProviders())}
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err) // 위 타입은 늘 직렬화된다
+	}
+	return string(b)
 }

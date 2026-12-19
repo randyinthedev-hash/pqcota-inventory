@@ -62,6 +62,7 @@ func detailOf(f *discoveryv1.Finding) string {
 			f.GetOpenssl().GetVersion(), short(f.GetOpenssl().GetBindingMode().String(), "OPENSSL_BINDING_MODE_"))
 	case f.GetJca() != nil:
 		detail = fmt.Sprintf("providers=%d %s", len(f.GetJca().GetProviderSet()), f.GetPqcReadiness())
+		detail += jdkDetail(f.GetJca())
 		if insts := f.GetJca().GetInstances(); len(insts) > 0 {
 			detail += "  " + instancesDetail(insts)
 		}
@@ -96,9 +97,46 @@ func instancesDetail(insts []*discoveryv1.JcaInstance) string {
 			unobserved++
 			state = " chain not observed"
 		}
-		parts = append(parts, fmt.Sprintf("%s×%d[%s]%s", shortID(in.GetVariantKey()), in.GetCount(), strings.Join(modes, ","), state))
+		parts = append(parts, fmt.Sprintf("%s×%d[%s]%s%s", shortID(in.GetVariantKey()), in.GetCount(), strings.Join(modes, ","), state, instanceJdk(in)))
 	}
 	return fmt.Sprintf("instances=%d variants=%d unobserved=%d (%s)", jvms, len(insts), unobserved, strings.Join(parts, "; "))
+}
+
+// jdkDetail — JDK 요약과 프로바이더 판(pqcota#12). 요약 문자열은 정규화가 정한 그대로 낸다(값 하나이거나 사유).
+// 값이 없으면(옛 수집기) 아무것도 붙이지 않는다 — 옛 스냅샷의 줄이 바뀌지 않는다.
+func jdkDetail(j *discoveryv1.JcaAxes) string {
+	out := ""
+	if v := j.GetJdkVersion(); v != "" {
+		out += fmt.Sprintf("  jdk=%q", v)
+	}
+	if v := j.GetJdkVendor(); v != "" {
+		out += fmt.Sprintf(" vendor=%q", v)
+	}
+	if ps := j.GetProviders(); len(ps) > 0 {
+		var vs []string
+		for _, p := range ps {
+			vs = append(vs, p.GetName()+"="+nz(p.GetVersion()))
+		}
+		out += "  provider_versions=" + strings.Join(vs, ",")
+	} else if s := j.GetProvidersSummary(); s != "" {
+		out += fmt.Sprintf("  provider_versions=%q", s)
+	}
+	return out
+}
+
+// instanceJdk — 변형 하나의 JDK. 두 출처가 다르면 둘 다 보인다. 어느 쪽이 맞는지 고르지 않는다.
+func instanceJdk(in *discoveryv1.JcaInstance) string {
+	rt, rel := in.GetJdkRuntime().GetVersion(), in.GetJdkRelease().GetVersion()
+	switch {
+	case len(in.GetJdkMismatch()) > 0:
+		return fmt.Sprintf(" jdk runtime=%s release=%s (sources disagree: %s)",
+			nz(in.GetJdkRuntime().GetRuntimeVersion()), nz(in.GetJdkRelease().GetRuntimeVersion()), strings.Join(in.GetJdkMismatch(), ","))
+	case rt != "":
+		return " jdk=" + rt
+	case rel != "":
+		return " jdk=" + rel
+	}
+	return ""
 }
 
 func shortID(s string) string {
