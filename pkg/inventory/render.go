@@ -289,7 +289,7 @@ func RenderDiff(a, b *history.Snapshot) string {
 	return sb.String()
 }
 
-// writeEdgeDiff — 엣지를 엣지 id(normalize.EdgeIdentity)로 맞대어 사라진 것·새로 생긴 것·횟수만 바뀐 것을
+// writeEdgeDiff — 엣지를 엣지 키(normalize.EdgeKey)로 맞대어 사라진 것·새로 생긴 것·횟수만 바뀐 것을
 // 적는다. 같으면 아무것도 적지 않는다.
 //
 // 엣지 id에는 앱 키가 들어간다. 그래서 수집기가 앱을 짚는 방식이 바뀌면(v0.13.0: 같은 목적지에 붙은 서비스가
@@ -338,11 +338,11 @@ type edgeCount struct {
 	count uint64
 }
 
-// indexEdges — 엣지 id → 엣지와 횟수. 정규화가 같은 id를 이미 합치지만, 합치지 않은 입력이 와도 횟수를 더한다.
-func indexEdges(es []*discoveryv1.ObservedEdge) map[string]edgeCount {
-	m := make(map[string]edgeCount, len(es))
+// indexEdges — 엣지 키 → 엣지와 횟수. 정규화가 같은 키를 이미 합치지만, 합치지 않은 입력이 와도 횟수를 더한다.
+func indexEdges(es []*discoveryv1.ObservedEdge) map[normalize.EdgeKey]edgeCount {
+	m := make(map[normalize.EdgeKey]edgeCount, len(es))
 	for _, e := range es {
-		id := normalize.EdgeIdentity(e)
+		id := normalize.KeyOf(e)
 		c, ok := m[id]
 		if !ok {
 			c.edge = e
@@ -353,12 +353,13 @@ func indexEdges(es []*discoveryv1.ObservedEdge) map[string]edgeCount {
 	return m
 }
 
-func sortedEdgeKeys(m map[string]edgeCount) []string {
-	out := make([]string, 0, len(m))
+// sortedEdgeKeys — 키를 엣지 순서(history.CompareEdges)로. 키가 다르면 안정 필드가 다르므로 순서가 하나로 정해진다.
+func sortedEdgeKeys(m map[normalize.EdgeKey]edgeCount) []normalize.EdgeKey {
+	out := make([]normalize.EdgeKey, 0, len(m))
 	for k := range m {
 		out = append(out, k)
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return history.CompareEdges(m[out[i]].edge, m[out[j]].edge) < 0 })
 	return out
 }
 

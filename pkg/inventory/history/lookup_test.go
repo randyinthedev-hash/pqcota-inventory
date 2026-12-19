@@ -24,10 +24,10 @@ func snapV(node, ruleset, alg string) *Snapshot {
 	}
 }
 
-// ★ 중복 억제는 v1로 접는다. 옛 지문(ContentHash)이 같아도 규칙 판이나 제외 수가 다르면 다른
-// 상태이고, v1이 없는 옛 행은 같은 행이 아니다 — 새 행을 만든다. 옛 지문으로 계속 접으면
-// 업그레이드 뒤에도 v1 열이 영원히 비어 v1 참조를 찾지 못한다.
-func TestDedupFoldsOnV1NotOnLegacyHash(t *testing.T) {
+// ★ 중복 억제는 v2로 접는다(v0.29.0. 그 전에는 v1). 옛 지문(ContentHash)이 같아도 규칙 판이나 제외 수가 다르면
+// 다른 상태다. v2가 없는 행(v0.28.x 이하가 쓴 행)은 v1이 같아도 같은 행이 아니다 — 새 행을 만든다. 그래야 업그레이드
+// 뒤 v2 열이 채워진 행이 생기고, 다음 적재부터 그 행으로 접힌다(일회성 스냅샷, 계획 §3).
+func TestDedupFoldsOnV2(t *testing.T) {
 	m := NewMemStore()
 
 	// 같은 내용을 두 번 — 접힌다.
@@ -39,19 +39,32 @@ func TestDedupFoldsOnV1NotOnLegacyHash(t *testing.T) {
 		t.Fatal("같은 상태를 다시 적재했는데 접히지 않았다")
 	}
 
-	// 같은 내용, 다른 규칙 판 — 옛 지문은 같지만 v1은 다르다. 접히면 안 된다.
+	// 같은 내용, 다른 규칙 판 — 옛 지문은 같지만 v1·v2는 다르다. 접히면 안 된다.
 	c := snapV("n", "pqcota-enrich/v3", "X25519")
 	_ = m.Append(c)
 	if !c.Created {
 		t.Fatal("규칙 판이 다른데 옛 지문이 같다고 접혔다")
 	}
 
-	// 옛 행을 흉내 낸다: 직전 행의 v1을 지운다. 같은 내용이 오면 재사용하지 않고 새 행이어야 한다.
-	m.hashV1[c.ID] = ""
+	// v0.28.x가 쓴 행을 흉내 낸다: v1은 있고 v2가 없다. 같은 내용이 오면 재사용하지 않고 새 행이어야 한다.
+	m.hashV2[c.ID] = ""
 	d := snapV("n", "pqcota-enrich/v3", "X25519")
 	_ = m.Append(d)
 	if !d.Created || d.ID == c.ID {
-		t.Fatal("v1 이 없는 옛 행을 재사용했다 — v1 참조가 영원히 찾히지 않는다")
+		t.Fatal("v2 가 없는 옛 행을 재사용했다 — 그 노드는 v2 로 영원히 접히지 않는다")
+	}
+	// 그다음부터는 접힌다.
+	e := snapV("n", "pqcota-enrich/v3", "X25519")
+	_ = m.Append(e)
+	if e.Created || e.ID != d.ID {
+		t.Fatal("일회성 스냅샷 뒤 같은 내용이 접히지 않았다")
+	}
+	// v1 조회는 옛 행과 새 행을 모두 찾는다(최근 것).
+	if got, _ := m.ByContentHashV1("n", "pqcota-enrich/v3", ContentHashV1(c)); got == nil || got.ID != d.ID {
+		t.Fatalf("v1 조회가 최근 행을 찾지 못했다: %v", got)
+	}
+	if got, _ := m.ByContentHashV2("n", "pqcota-enrich/v3", ContentHashV2(c)); got == nil || got.ID != d.ID {
+		t.Fatalf("v2 조회가 새 행을 찾지 못했다: %v", got)
 	}
 }
 

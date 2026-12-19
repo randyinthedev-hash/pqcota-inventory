@@ -41,6 +41,10 @@ ALTER TABLE pqcota_snapshots ADD COLUMN IF NOT EXISTS excluded_by_scope INT NOT 
 -- 키가 아니다. 옛 지문으로 접으면 v1 이 없는 옛 행이 재사용되어 v1 참조가 영원히 찾히지 않는다.
 -- 기존 행은 NULL 이고 소급하지 않는다: 어느 규칙으로 계산했는지 값이 말하지 못한다.
 ALTER TABLE pqcota_snapshots ADD COLUMN IF NOT EXISTS content_hash_v1 TEXT;
+-- 내용 지문 v2(규격 pqcota-snapshot-content/v2, v0.29.0). **v0.29.0부터 접는 기준은 이것이다.** v1은 참조와 호환을
+-- 위해 그대로 계산해 저장한다. 기존 행은 NULL 이고 소급하지 않는다 — 그래서 업그레이드 뒤 노드마다 첫 적재 한 번은
+-- 내용이 같아도 새 스냅샷이 생긴다(v1을 들일 때와 같은 일회성 비용).
+ALTER TABLE pqcota_snapshots ADD COLUMN IF NOT EXISTS content_hash_v2 TEXT;
 
 -- 관측 기록(가벼움) — 적재할 때마다 1행. 스냅샷은 변화 시에만 쌓이므로,
 -- "언제·몇 번 관측했나"(관측 증명)는 이쪽이 보존한다.
@@ -80,6 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_pqcota_snap_org ON pqcota_snapshots(org, node_id,
 -- 참조 조회 (org, node, ruleset, v1 지문). org 열이 위에서 생긴 뒤에 만들어야 한다 — 새 DB 에서
 -- 이 줄이 org 보다 앞에 있으면 "column org does not exist" 로 스키마 전체가 멈춘다(CI 에서 그랬다).
 CREATE INDEX IF NOT EXISTS idx_pqcota_snap_ref ON pqcota_snapshots(org, node_id, ruleset_ver, content_hash_v1);
+CREATE INDEX IF NOT EXISTS idx_pqcota_snap_ref2 ON pqcota_snapshots(org, node_id, ruleset_ver, content_hash_v2);
 CREATE INDEX IF NOT EXISTS idx_pqcota_obs_org  ON pqcota_observations(org, node_id, seq);
 CREATE INDEX IF NOT EXISTS idx_pqcota_ret_org  ON pqcota_retention_events(org, node_id, seq);
 
@@ -288,14 +293,16 @@ func (p *PgStore) snapshotTx(ctx context.Context, tx pgx.Tx, s *Snapshot) error 
 	}
 	hash := ContentHash(s)
 	hashV1 := ContentHashV1(s)
+	hashV2 := ContentHashV2(s)
 
+	// v2로 접는다(v0.29.0). v2가 빈 옛 행은 같은 행이 아니다 — 새 행을 만든다.
 	var prevID string
 	var prevSeq int64
 	var prevAt time.Time
 	err = tx.QueryRow(ctx,
 		`SELECT id, seq, created_at FROM pqcota_snapshots
-		 WHERE org=$1 AND node_id=$2 AND ruleset_ver=$3 AND content_hash_v1=$4 ORDER BY seq DESC LIMIT 1`,
-		p.org, s.NodeID, s.RulesetVersion, hashV1).Scan(&prevID, &prevSeq, &prevAt)
+		 WHERE org=$1 AND node_id=$2 AND ruleset_ver=$3 AND content_hash_v2=$4 ORDER BY seq DESC LIMIT 1`,
+		p.org, s.NodeID, s.RulesetVersion, hashV2).Scan(&prevID, &prevSeq, &prevAt)
 	switch {
 	case err == nil:
 		s.ID, s.Seq, s.CreatedAt, s.Created = prevID, prevSeq, prevAt, false
@@ -309,11 +316,12 @@ func (p *PgStore) snapshotTx(ctx context.Context, tx pgx.Tx, s *Snapshot) error 
 
 // insertSnapshotTx — 스냅샷 행 하나를 쓴다. at이 nil이면 created_at은 DB가 부여한다(clock_timestamp). 복원은 원래
 // 시각을 넘긴다. seq·created_at은 RETURNING으로 되받아 호출자의 스냅샷에 채운다.
+// v2는 늘 내용으로 계산한다(복원도 그렇다 — 복원 기록은 v1만 담고, v2는 내용에서 다시 나온다).
 func (p *PgStore) insertSnapshotTx(ctx context.Context, tx pgx.Tx, s *Snapshot, fj, cj, ej []byte, hash, hashV1 string, at *time.Time) error {
 	if err := tx.QueryRow(ctx,
-		`INSERT INTO pqcota_snapshots(org,id,node_id,ruleset_ver,findings,completeness,edges,content_hash,excluded_by_scope,content_hash_v1,created_at)
-		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,coalesce($11::timestamptz, clock_timestamp())) RETURNING seq, created_at`,
-		p.org, s.ID, s.NodeID, s.RulesetVersion, fj, cj, ej, hash, s.ExcludedByScope, hashV1, at).Scan(&s.Seq, &s.CreatedAt); err != nil {
+		`INSERT INTO pqcota_snapshots(org,id,node_id,ruleset_ver,findings,completeness,edges,content_hash,excluded_by_scope,content_hash_v1,content_hash_v2,created_at)
+		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,coalesce($12::timestamptz, clock_timestamp())) RETURNING seq, created_at`,
+		p.org, s.ID, s.NodeID, s.RulesetVersion, fj, cj, ej, hash, s.ExcludedByScope, hashV1, ContentHashV2(s), at).Scan(&s.Seq, &s.CreatedAt); err != nil {
 		return err
 	}
 	s.Created = true
@@ -441,6 +449,18 @@ func (p *PgStore) ByContentHashV1(node, ruleset, digest string) (*Snapshot, erro
 	row := p.pool.QueryRow(context.Background(),
 		`SELECT `+snapCols+` FROM pqcota_snapshots
 		 WHERE org=$1 AND node_id=$2 AND ruleset_ver=$3 AND content_hash_v1=$4 ORDER BY seq DESC LIMIT 1`,
+		p.org, node, ruleset, digest)
+	return scanSnapshot(row)
+}
+
+// ByContentHashV2 — (org, node, ruleset, v2 지문). v0.29.0 이후에 쓴 행만 찾힌다(옛 행은 v2가 NULL).
+func (p *PgStore) ByContentHashV2(node, ruleset, digest string) (*Snapshot, error) {
+	if digest == "" {
+		return nil, nil
+	}
+	row := p.pool.QueryRow(context.Background(),
+		`SELECT `+snapCols+` FROM pqcota_snapshots
+		 WHERE org=$1 AND node_id=$2 AND ruleset_ver=$3 AND content_hash_v2=$4 ORDER BY seq DESC LIMIT 1`,
 		p.org, node, ruleset, digest)
 	return scanSnapshot(row)
 }

@@ -85,6 +85,12 @@ type SnapshotLookup interface {
 	ByContentHashV1(node, ruleset, digest string) (*Snapshot, error)
 }
 
+// SnapshotLookupV2 — v2 내용 지문으로 찾는 조회(v0.29.0). [SnapshotLookup]을 넓히지 않으려고 따로 둔다.
+// v0.29.0 이후에 쓴 스냅샷만 찾힌다. 그 전 행에는 v2가 없다(소급하지 않는다).
+type SnapshotLookupV2 interface {
+	ByContentHashV2(node, ruleset, digest string) (*Snapshot, error)
+}
+
 // MemStore — 인메모리 append-only 구현(테스트·단일 실행용). 영속화는 PgStore.
 //
 // **PgStore와 같은 규칙으로 조직에 묶인다.** 한 MemStore는 한 조직만 담는다 — 테스트가 격리 없는
@@ -95,7 +101,8 @@ type MemStore struct {
 	seq    int64 // PgStore의 BIGSERIAL에 대응 — 전역 단조증가
 	byNode map[string][]*Snapshot
 	hash   map[string]string              // 스냅샷 id → 내용 지문(중복 억제, 옛 규칙)
-	hashV1 map[string]string              // 스냅샷 id → 참조용 지문(v1). **접는 기준**
+	hashV1 map[string]string              // 스냅샷 id → 참조용 지문(v1). 복원의 대조 기준
+	hashV2 map[string]string              // 스냅샷 id → 내용 지문 v2. **접는 기준**(v0.29.0)
 	obs    map[string]map[string]*ObsStat // node → 스냅샷 id → 관측 요약
 	cur    map[string]string              // node → 가장 최근 관측이 가리킨 스냅샷 id(현재 스냅샷, [Store.Latest])
 	events []RetentionEvent               // 절단 기록(보존 정책 집행 흔적)
@@ -126,6 +133,7 @@ func newMem(o org.ID) *MemStore {
 		byNode: make(map[string][]*Snapshot),
 		hash:   make(map[string]string),
 		hashV1: make(map[string]string),
+		hashV2: make(map[string]string),
 		obs:    make(map[string]map[string]*ObsStat),
 		cur:    make(map[string]string),
 	}
@@ -144,8 +152,7 @@ func (m *MemStore) appendLocked(s *Snapshot, now time.Time) {
 	// 실질 내용이 이력의 어느 스냅샷과 같으면 스냅샷을 새로 만들지 않는다 — 관측 사실만 기록한다.
 	// PgStore와 같은 규칙이다: 이력 전체에서 같은 규칙 판·같은 v1 지문의 가장 최근 행을 다시 쓴다
 	// (A → B → A의 세 번째 A는 첫 A를 가리킨다). 지금 상태는 관측 기록이 정한다([MemStore.Latest]).
-	// **v1 지문으로 접는다.** 옛 지문(ContentHash)으로 접으면 v1이 없는 옛 행이 재사용되어
-	// v1 참조가 영원히 찾히지 않는다. v1이 빈 옛 행은 같은 행이 아니다 — 새 행을 만든다.
+	// **v2 지문으로 접는다**(v0.29.0. 그 전에는 v1). v2가 빈 행은 같은 행이 아니다 — 새 행을 만든다.
 	if prev := m.sameContentLocked(s); prev != nil {
 		s.ID, s.Seq, s.CreatedAt, s.Created = prev.ID, prev.Seq, prev.CreatedAt, false
 		m.observeLocked(s.NodeID, prev.ID, now)
@@ -160,16 +167,25 @@ func (m *MemStore) appendLocked(s *Snapshot, now time.Time) {
 	s.Created = true
 	m.hash[s.ID] = ContentHash(s)
 	m.hashV1[s.ID] = ContentHashV1(s)
+	m.hashV2[s.ID] = ContentHashV2(s)
 	m.byNode[s.NodeID] = append(m.byNode[s.NodeID], s)
 	m.observeLocked(s.NodeID, s.ID, now)
 }
 
-// sameContentLocked — 같은 노드·같은 규칙 판·같은 v1 지문의 가장 최근 스냅샷. 없으면 nil.
+// sameContentLocked — 같은 노드·같은 규칙 판·같은 v2 지문의 가장 최근 스냅샷. 없으면 nil. 적재가 접는 기준이다.
 func (m *MemStore) sameContentLocked(s *Snapshot) *Snapshot {
-	h := ContentHashV1(s)
+	return m.sameHashLocked(s, m.hashV2, ContentHashV2(s))
+}
+
+// sameContentV1Locked — v1으로 본 같은 내용. 복원의 대조가 쓴다(복원 기록은 v1을 담는다. PgStore와 같다).
+func (m *MemStore) sameContentV1Locked(s *Snapshot) *Snapshot {
+	return m.sameHashLocked(s, m.hashV1, ContentHashV1(s))
+}
+
+func (m *MemStore) sameHashLocked(s *Snapshot, hashes map[string]string, h string) *Snapshot {
 	snaps := m.byNode[s.NodeID]
 	for i := len(snaps) - 1; i >= 0; i-- {
-		if p := snaps[i]; p.RulesetVersion == s.RulesetVersion && m.hashV1[p.ID] != "" && m.hashV1[p.ID] == h {
+		if p := snaps[i]; p.RulesetVersion == s.RulesetVersion && hashes[p.ID] != "" && hashes[p.ID] == h {
 			return p
 		}
 	}
@@ -241,6 +257,21 @@ func (m *MemStore) ByContentHashV1(node, ruleset, digest string) (*Snapshot, err
 	for i := len(snaps) - 1; i >= 0; i-- {
 		s := snaps[i]
 		if s.RulesetVersion == ruleset && m.hashV1[s.ID] == digest {
+			return s, nil
+		}
+	}
+	return nil, nil
+}
+
+func (m *MemStore) ByContentHashV2(node, ruleset, digest string) (*Snapshot, error) {
+	if digest == "" {
+		return nil, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	snaps := m.byNode[node]
+	for i := len(snaps) - 1; i >= 0; i-- {
+		if s := snaps[i]; s.RulesetVersion == ruleset && m.hashV2[s.ID] == digest {
 			return s, nil
 		}
 	}

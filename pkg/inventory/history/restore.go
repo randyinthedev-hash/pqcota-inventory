@@ -436,6 +436,7 @@ func (m *MemStore) RestoreObservation(in RestoreInput) (RestoreRef, error) {
 		cp.Seq, cp.Created = m.seq, true
 		m.hash[cp.ID] = ContentHash(&cp)
 		m.hashV1[cp.ID] = in.ContentHashV1
+		m.hashV2[cp.ID] = ContentHashV2(&cp)
 		m.byNode[node] = append(m.byNode[node], &cp)
 	}
 	m.observeLocked(node, in.Snapshot.ID, in.LoadedAt)
@@ -478,7 +479,7 @@ func (m *MemStore) existingLocked(in RestoreInput) (*Snapshot, error) {
 			return s, nil
 		}
 	}
-	if prev := m.sameContentLocked(in.Snapshot); prev != nil {
+	if prev := m.sameContentV1Locked(in.Snapshot); prev != nil {
 		return nil, refuse("node %s already has snapshot %s with the same content; the record says %s", in.NodeID, prev.ID, in.Snapshot.ID)
 	}
 	return nil, nil

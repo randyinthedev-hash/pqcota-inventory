@@ -6,6 +6,7 @@ package normalize
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -55,7 +56,13 @@ import (
 // readiness·FIPS는 같지 않을 때 `varies (N variants)`다. 같은 관측에서 v3와 다른 id가 나오므로 판을 올렸다.
 // 종류가 없는 옛 입력은 v3와 같은 id·값이다. v3 스냅샷과 v4 스냅샷의 「사라짐」·「추가」에는 이 식별 규칙
 // 변경의 영향이 섞일 수 있다.
-const RulesetVersion = "pqcota-enrich/v4"
+//
+// v5(v0.29.0) — 두 가지다. ① 값에 `|`가 든 finding의 id를 구조화한 형식(pqcota-finding-id/v2)으로 만든다 —
+// 이어 붙인 문자열의 경계가 옮겨져 서로 다른 자산이 한 id가 되던 것을 막는다. `|`가 없는 입력은 v4와 같은 id다.
+// 정규화가 합치는 엣지의 키도 구조체로 바꿔 같은 일이 엣지에서 생기지 않는다. ② JCA 배포본 요약(jdk_vendor·
+// jdk_version·providers·providers_summary)과 변형의 JDK 두 출처·판 불일치·프로바이더 구조를 채운다(pqcota#12).
+// 새 수집기의 입력이 아니면 이 칸들은 빈 값이다. 규칙 판이 바뀌므로 v4 스냅샷과 같은 내용이라도 새 스냅샷이 생긴다.
+const RulesetVersion = "pqcota-enrich/v5"
 
 func Normalize(results []*discoveryv1.CollectionResult, snapshotID, nodeID, rulesetVersion string,
 	store history.Store, policy *scope.AssetPolicy) (*history.Snapshot, error) {
@@ -136,7 +143,7 @@ func build(results []*discoveryv1.CollectionResult, snapshotID, nodeID, rulesetV
 	var comp *commonv1.Completeness
 	var conflicts []string
 
-	byEdge := make(map[string]int) // 엣지 동일성 키 → edges의 자리
+	byEdge := make(map[EdgeKey]int) // 엣지 동일성 키 → edges의 자리
 	var edges []*discoveryv1.ObservedEdge
 
 	for _, res := range results {
@@ -174,7 +181,7 @@ func build(results []*discoveryv1.CollectionResult, snapshotID, nodeID, rulesetV
 		}
 		// 관측 통신 엣지(network-collector, 인벤토리 설계 §6)도 스냅샷 관측 레인에 싣는다. 노드 내부 자산과 별도.
 		for _, e := range res.GetObservedEdges() {
-			k := EdgeIdentity(e)
+			k := KeyOf(e)
 			if i, dup := byEdge[k]; dup {
 				// **안정 필드가 전부 같을 때만** 같은 엣지다. 그때는 횟수를 합치고 시각을 넓힌다.
 				// 하나라도 다르면 다른 관측이라 둘 다 남는다 — 협상 그룹이 다른 두 연결은 두 사실이다.
@@ -208,19 +215,33 @@ func build(results []*discoveryv1.CollectionResult, snapshotID, nodeID, rulesetV
 	}, nil
 }
 
-// EdgeIdentity — 엣지 동일성(인벤토리 설계 §7.3.2). **안정 필드 전부**다: 방향·주소·포트·
-// 프로토콜·역할·탐지 방법·협상 그룹·암호군·앱. 관측 횟수와 시각만 뺀다 — 그 둘은 같은
-// 엣지를 다시 본 사실이지 다른 엣지가 아니다.
-//
-// 전에는 방향·프로토콜·협상 그룹뿐이었다. 그러면 암호군이나 앱이 다른 두 관측이 하나로
-// 접혀 먼저 온 것만 남았고, 결과 순서가 바뀌면 남는 것이 바뀌었다. history의 지문도 이 키로
-// 정렬하므로 두 자리가 같은 것을 「같은 엣지」로 본다.
+// EdgeKey — 엣지 동일성(인벤토리 설계 §7.3.2). **안정 필드 전부**다: 방향·주소·포트·프로토콜·역할·탐지 방법·
+// 협상 그룹·암호군·앱. 관측 횟수와 시각만 뺀다 — 그 둘은 같은 엣지를 다시 본 사실이지 다른 엣지가 아니다.
+// 비교 가능한 구조체라 맵 키로 쓴다. 필드를 문자열로 잇지 않으므로 값에 구분자가 들어도 두 엣지가 겹치지 않는다
+// (v0.28.0까지는 `|`로 이었다).
+type EdgeKey struct {
+	Src, Dst, Addr              string
+	Port                        uint32
+	Protocol, Role, Detection   string
+	Group, Cipher, App, AppKind string
+}
+
+// KeyOf — 엣지의 [EdgeKey].
+func KeyOf(e *discoveryv1.ObservedEdge) EdgeKey {
+	return EdgeKey{e.GetSrcNodeId(), e.GetDstNodeId(), e.GetDstAddr(), e.GetPort(),
+		e.GetProtocol().String(), e.GetRole().String(), e.GetDetectionMethod().String(),
+		e.GetNegotiatedGroup(), e.GetCipher(), e.GetAppKey(), e.GetAppKeyKind()}
+}
+
+// EdgeIdentity — [EdgeKey]를 문자열로. 다른 패키지가 「같은 엣지」의 기준을 문자열로 다룰 때 쓴다. 저장하지 않는다.
+// v0.29.0부터 필드를 JSON 배열로 직렬화한다(경계를 지킨다). 그 전에는 `|`로 이어 값 속의 `|`가 경계를 옮겼다.
 func EdgeIdentity(e *discoveryv1.ObservedEdge) string {
-	return strings.Join([]string{
+	b, _ := json.Marshal([]string{
 		e.GetSrcNodeId(), e.GetDstNodeId(), e.GetDstAddr(), fmt.Sprint(e.GetPort()),
 		e.GetProtocol().String(), e.GetRole().String(), e.GetDetectionMethod().String(),
 		e.GetNegotiatedGroup(), e.GetCipher(), e.GetAppKey(), e.GetAppKeyKind(),
-	}, "|")
+	})
+	return string(b)
 }
 
 // mergeEdge — 같은 엣지를 다시 본 것을 하나로. 횟수를 합치고 첫·마지막 시각을 넓힌다.
@@ -266,7 +287,7 @@ func sortFindings(fs []*discoveryv1.Finding) {
 }
 
 func sortEdges(es []*discoveryv1.ObservedEdge) {
-	sort.SliceStable(es, func(i, j int) bool { return EdgeIdentity(es[i]) < EdgeIdentity(es[j]) })
+	sort.SliceStable(es, func(i, j int) bool { return history.CompareEdges(es[i], es[j]) < 0 })
 }
 
 // mergeCompleteness — 여러 collector의 완전성을 합친다. covered는 합집합, missing은

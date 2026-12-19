@@ -236,6 +236,8 @@ func metaProperties(in Input, sum Summary) []property {
 		{"pqcota:snapshot.stored_at", ts(s.CreatedAt)},
 		{"pqcota:snapshot.ruleset_version", s.RulesetVersion},
 		{"pqcota:snapshot.content_fingerprint", history.ContentHashV1(s)},
+		// v2(v0.29.0): 이력이 접는 기준. 규칙 이름은 pqcota-snapshot-content/v2다. 위의 v1은 호환과 참조용으로 둔다.
+		{"pqcota:snapshot.content_fingerprint_v2", history.ContentHashV2(s)},
 	}
 	if c := s.Completeness; c != nil {
 		if v := layers(c.GetLayersCovered()); v != "" {

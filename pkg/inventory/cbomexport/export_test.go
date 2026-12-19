@@ -309,7 +309,7 @@ func TestTimesAndProvenance(t *testing.T) {
 		t.Errorf("observations %q", obs)
 	}
 	for _, name := range []string{"pqcota:node", "pqcota:snapshot.id", "pqcota:snapshot.selection", "pqcota:snapshot.ruleset_version",
-		"pqcota:snapshot.content_fingerprint", "pqcota:completeness.layers_covered", "pqcota:completeness.layers_missing", "pqcota:note.times", "pqcota:note.relations"} {
+		"pqcota:snapshot.content_fingerprint", "pqcota:snapshot.content_fingerprint_v2", "pqcota:completeness.layers_covered", "pqcota:completeness.layers_missing", "pqcota:note.times", "pqcota:note.relations"} {
 		if len(meta(d, name)) != 1 {
 			t.Errorf("%s missing", name)
 		}
@@ -388,7 +388,7 @@ func TestAlgorithmsPerFinding(t *testing.T) {
 	b1, d, sum := build(t, mk(false))
 	b2, _, _ := build(t, mk(true))
 	// 스냅샷의 내용 지문은 CNG가 열거한 순서까지 담는다(관측한 그대로다). 그 값만 가리고 견준다.
-	fp := regexp.MustCompile(`("pqcota:snapshot.content_fingerprint",\s*"value": ")[0-9a-f]+`)
+	fp := regexp.MustCompile(`("pqcota:snapshot.content_fingerprint(?:_v2)?",\s*"value": ")[0-9a-f]+`)
 	if a, b := fp.ReplaceAll(b1, []byte("${1}X")), fp.ReplaceAll(b2, []byte("${1}X")); !bytes.Equal(a, b) {
 		t.Errorf("the input order changed the bytes:\n%s\n---\n%s", a, b)
 	}
@@ -459,7 +459,7 @@ func TestAlgorithmRefsDoNotCollide(t *testing.T) {
 	}
 	b1, d, sum := build(t, mk(false))
 	b2, _, _ := build(t, mk(true))
-	fp := regexp.MustCompile(`("pqcota:snapshot.content_fingerprint",\s*"value": ")[0-9a-f]+`)
+	fp := regexp.MustCompile(`("pqcota:snapshot.content_fingerprint(?:_v2)?",\s*"value": ")[0-9a-f]+`)
 	if a, b := fp.ReplaceAll(b1, []byte("${1}X")), fp.ReplaceAll(b2, []byte("${1}X")); !bytes.Equal(a, b) {
 		t.Error("the input order changed the bytes")
 	}
@@ -782,7 +782,7 @@ func TestEdgeRefsDoNotCollide(t *testing.T) {
 	}
 	b2, _, _ := build(t, edgeInput(rev))
 	// 내용 지문은 스냅샷의 것이고, 동일성이 같은 두 기록(dupA·dupB)의 저장 순서까지 담는다. 그것만 가리고 견준다.
-	fp := regexp.MustCompile(`("pqcota:snapshot.content_fingerprint",\s*"value": ")[0-9a-f]+`)
+	fp := regexp.MustCompile(`("pqcota:snapshot.content_fingerprint(?:_v2)?",\s*"value": ")[0-9a-f]+`)
 	if x, y := fp.ReplaceAll(b, []byte("${1}X")), fp.ReplaceAll(b2, []byte("${1}X")); !bytes.Equal(x, y) {
 		t.Error("the input order changed the bytes")
 	}

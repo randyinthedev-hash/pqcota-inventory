@@ -169,10 +169,12 @@ func renderObservedDOT(edges []*discoveryv1.ObservedEdge, ip2node map[string]str
 	b.WriteString(`  labelloc="b"; fontsize=11; label="grade:  🟢 PQC/hybrid   🔴 classical = quantum-vulnerable   ⚪ unknown";` + "\n")
 	b.WriteString(`  node [shape=box, style="rounded,filled", fillcolor="#eeeeff", fontname="sans"];` + "\n")
 	b.WriteString(`  edge [fontname="sans", fontsize=10];` + "\n\n")
-	seen := map[string]bool{}
+	// 같은 선을 한 번만 그린다. 키는 구조체다 — 노드 ID에 `|`가 들어도 서로 다른 선이 겹치지 않는다(v0.29.0).
+	type lineKey struct{ src, dst, proto, role string }
+	seen := map[lineKey]bool{}
 	for _, e := range edges {
 		dst := resolveDst(e, ip2node)
-		key := e.GetSrcNodeId() + "|" + dst + "|" + protoName(e.GetProtocol()) + "|" + e.GetRole().String()
+		key := lineKey{e.GetSrcNodeId(), dst, protoName(e.GetProtocol()), e.GetRole().String()}
 		if seen[key] {
 			continue
 		}

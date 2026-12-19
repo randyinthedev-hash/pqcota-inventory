@@ -126,11 +126,40 @@ func findingID(node, name string, props map[string]string) string {
 		props["pqcota:crypto_runtime"],
 		props["pqcota:openssl.fork"],
 	}
+	path := ""
 	if p := props["pqcota:openssl.path"]; p != "" && props["pqcota:crypto_runtime"] == "openssl" {
+		path = p
 		parts = append(parts, p)
+	}
+	// 부분 가운데 하나라도 `|`를 담으면 이어 붙인 문자열의 경계가 옮겨져 다른 자산과 같은 id가 될 수 있다
+	// ((경로 "/p", fork 없음)과 (경로 없음, fork "|/p")). 그런 입력만 구조화한 형식으로 만든다(v0.29.0).
+	// `|`가 없는 입력은 옛 바이트 그대로다 — 모든 id를 바꾸면 모든 노드의 이력·diff·참조가 한 번에 끊긴다.
+	for _, p := range parts {
+		if strings.Contains(p, "|") {
+			return findingIDv2(node, name, props["pqcota:crypto_runtime"], props["pqcota:openssl.fork"], path)
+		}
 	}
 	key := strings.Join(parts, "|")
 	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+// findingIDFormatV2 — `|`가 든 입력의 finding id 형식. 형식 표지와 필드 이름을 담은 JSON의 SHA-256이다.
+//
+// 옛 형식과 겹치려면 옛 형식의 해시 입력(`|`로 이은 문자열)이 이 JSON과 같아야 하고, 그러려면 노드 ID가
+// `{"format":"pqcota-finding-id/v2"`로 시작해야 한다. 우연히는 생기지 않는다 — 막으려는 것은 우연한 병합이다.
+const findingIDFormatV2 = "pqcota-finding-id/v2"
+
+func findingIDv2(node, name, runtime, fork, path string) string {
+	b, _ := json.Marshal(struct {
+		Format    string `json:"format"`
+		Node      string `json:"node"`
+		Component string `json:"component"`
+		Runtime   string `json:"runtime"`
+		Fork      string `json:"fork"`
+		Path      string `json:"path"`
+	}{findingIDFormatV2, node, name, runtime, fork, path})
+	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
 

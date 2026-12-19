@@ -60,8 +60,19 @@ func ContentHash(s *Snapshot) string {
 		}
 	}
 
+	// 옛 규칙이다. 앱을 보지 않으므로 앱만 바뀐 변화를 알아채지 못한다. 접는 데 쓰지 않는다(v1 뒤로는 v1, v0.29.0부터는 v2).
+	// 줄 바이트는 그대로 두고 정렬만 결정적으로 한다(v0.29.0): edgeKey가 같으면 그룹, cipher 순으로 더 비교한다.
+	// 그래도 같으면 줄 바이트가 같으므로 순서가 결과에 영향을 주지 않는다.
 	es := append([]*discoveryv1.ObservedEdge(nil), s.Edges...)
-	sort.Slice(es, func(i, j int) bool { return edgeKey(es[i]) < edgeKey(es[j]) })
+	sort.SliceStable(es, func(i, j int) bool {
+		if a, b := edgeKey(es[i]), edgeKey(es[j]); a != b {
+			return a < b
+		}
+		if a, b := es[i].GetNegotiatedGroup(), es[j].GetNegotiatedGroup(); a != b {
+			return a < b
+		}
+		return es[i].GetCipher() < es[j].GetCipher()
+	})
 	for _, e := range es {
 		fmt.Fprintf(h, "E|%s|%s|%s\n", edgeKey(e), e.GetNegotiatedGroup(), e.GetCipher())
 	}
