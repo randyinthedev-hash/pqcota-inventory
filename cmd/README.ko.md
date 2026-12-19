@@ -389,8 +389,9 @@ pqcota-inventory -init-schema
 | 발견 항목의 앱 키 | 그 라이브러리를 `dependsOn`하는 `application` 컴포넌트. 프로세스가 아니라 앱 키를 나타냅니다. 프로세스 여럿이 한 키를 쓸 수 있습니다 |
 | CNG가 열거한 알고리즘 | CNG가 부른 이름 그대로의 `cryptographic-asset` 컴포넌트. 그것을 열거한 라이브러리마다 하나씩 두고, 그 라이브러리가 `provides`합니다. CNG 종류는 속성으로 남기고, `primitive`는 종류만으로 정해질 때만 넣습니다(`cipher`·`rng`에는 넣지 않습니다) |
 | 관측한 통신 기록(v0.24.0부터) | `assetType: protocol`인 `cryptographic-asset` 컴포넌트. `protocolProperties.type`은 `tls`, `ssh`, QUIC이면 `other`(프로토콜은 속성으로 남깁니다), 모르면 `unknown`이고, cipher는 cipher suite로 넣습니다. 협상 그룹, 양자내성 등급, 역할, 상대, 포트, 관측 수, 처음·마지막으로 본 시각은 `pqcota:` 속성입니다. 그 소켓을 쥔 앱이 이 기록을 `dependsOn`합니다 |
+| JCA 발견 항목의 JDK 판과 프로바이더 판(v0.29.0부터) | 그 `library` 컴포넌트의 `pqcota:` 속성. 화면과 같은 요약 `pqcota:jca.jdk_vendor`·`pqcota:jca.jdk_version`, 모든 변형의 프로바이더 구조가 같으면 `pqcota:jca.providers`(JSON), 다르면 사유를 적은 `pqcota:jca.providers_summary`, 변형마다 기존 `pqcota:jca.instance` 옆에 `pqcota:jca.instance.detail`(JSON: 두 JDK 출처, 그 불일치, 프로바이더)입니다. 옛 수집기의 발견 항목에는 새 속성이 없습니다 |
 | 준비도·FIPS·조치 판정, 탐지 방법, 근거 강도 | `pqcota:` 속성에만 넣고 표준 필드로 옮기지 않습니다 |
-| 노드, 스냅샷 id, 규칙 세트, 내용 지문, 완전성, 스코프에서 뺀 자산 수 | `metadata`의 `pqcota:` 속성 |
+| 노드, 스냅샷 id, 규칙 세트, 내용 지문(v1, v0.29.0부터 v2도), 완전성, 스코프에서 뺀 자산 수 | `metadata`의 `pqcota:` 속성 |
 | 이 스냅샷의 관측마다, 그리고 그 원천 결과 | `metadata`의 `pqcota:observation`과 `pqcota:source_result`. 원천 결과마다 원래 관측 시각을 적고, v0.21.0 전에 적재한 관측은 출처 기록이 없다고 적습니다 |
 
 - **관계는 수집기가 직접 관측한 것만 만듭니다.** 앱 키가 같다는 것만으로 알고리즘 사용 관계를 만들지 않고, 통신 기록을 라이브러리와 잇지 않습니다. OpenSSL과 JCA의 알고리즘은 내보내지 않습니다. 인벤토리가 라이브러리마다 알고리즘을 두지 않기 때문입니다.
@@ -412,6 +413,8 @@ pqcota-inventory -init-schema
 조회는 테이블을 만들지 않습니다. 테이블이 없으면 `-init-schema`를 안내하고 종료 상태 1로 멈추며, 읽기 권한만 있는 계정으로도 실행됩니다.
 
 **`-diff`의 방향 규약: 첫 번째 인자 = 과거, 두 번째 = 최신**입니다(`added` = 두 번째에만 있음, `removed` = 첫 번째에만 있음). 시간 순서를 거꾸로 주면 방향이 반대로 읽히므로 **거꾸로 주면 경고합니다.** 발견 항목 id는 (노드, 이름, 런타임, fork, OpenSSL은 입력에 있으면 라이브러리 경로까지)의 해시입니다. 그래서 **버전이 바뀌어도 같은 자산의 `changed`로 잡히고**, 한 노드에 파일 이름이 같은 설치본이 둘이면 자산 둘로 남습니다. 규칙 세트가 다르면 파생 값의 차이가 재계산의 결과일 수 있다고 경고합니다.
+
+**JCA 줄은 JDK 판과 프로바이더 판을 보입니다**(v0.29.0, 수집기 0.2.0부터). `jdk="…"`와 `vendor="…"`는 finding의 요약이고, `provider_versions=`는 프로바이더마다의 판을 등록 순서로 보입니다. 요약은 **모든 변형에서 값을 확인했고 같을 때만** 값 하나입니다. 그 밖에는 사유를 이 순서로 보입니다: `varies (N variants)`(변형끼리 값이 다르다), `sources disagree in M of N variants`(한 변형 안에서 실행 중 JVM과 `<java home>/release`의 판이 다르다. 어느 쪽도 고르지 않는다), `not observed in U of N variants`(그 값을 모르는 변형이 있다). 다른 변형의 값을 모르면, 아는 값을 finding 전체의 값으로 적지 않습니다. 변형마다 자기 `jdk=`가 따로 보이고, 두 출처가 다르면 둘 다 보입니다. 공급자 문자열이 두 출처에서 다른 것은 불일치로 세지 않고 `<실행 중 JVM> (release file: <release>)`로 보입니다. 판을 관측하지 못한 프로바이더(정적 폴백)는 `unknown`으로 보입니다. 옛 수집기의 결과에는 이 값이 없고, 그 줄은 바뀌지 않습니다.
 
 **스냅샷은 변경 시점에만 쌓입니다.** 같은 상태를 다시 관측하면 새 스냅샷을 만들지 않고 **관측 기록**(가벼움)만 남기므로, `-history`의 `obs`와 `observed` 열이 "그 상태를 몇 번, 언제까지 다시 확인했는가"를 보여 줍니다. 그래서 무거운 저장은 **변경 횟수만큼만** 늘고, "매번 스캔했다"는 증거는 남습니다.
 
