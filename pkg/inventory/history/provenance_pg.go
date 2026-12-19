@@ -13,7 +13,8 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
-// AppendObservation — ObservationRecorder(provenance.go의 규칙). 노드 잠금을 잡은 한 트랜잭션에서:
+// AppendObservation — ObservationRecorder(provenance.go의 규칙). 노드 잠금을 잡은 한 트랜잭션에서: 받은 결과를
+// 저장된 원천 결과 행에 맞추고([resolveAliases], 충돌이면 아무것도 쓰지 않고 [*SourceConflictError]) 관측 키를 만든다.
 // 같은 관측 키의 관측이 있으면 적재 시도(reused)만 더하고 그것을 돌려준다. 없으면 원천 결과(처음 보는 것만) →
 // 스냅샷(내용 지문으로 접기) → 관측 기록(출처 열) → 연결 → 적재 시도(created)를 쓴다. 어느 단계가 실패하면 아무것도
 // 남지 않는다.
@@ -22,10 +23,8 @@ func (p *PgStore) AppendObservation(s *Snapshot, in ObservationInput) (Observati
 		return ObservationRef{}, err
 	}
 	ctx := context.Background()
-	skey := SourcesKey(in.Sources)
-	okey := ObservationKey(skey, in.ProcessingKey)
 
-	ref, err := p.appendObservationTx(ctx, s, in, skey, okey)
+	ref, err := p.appendObservationTx(ctx, s, in)
 	if !errors.Is(err, errObservationExists) {
 		return ref, err
 	}
@@ -42,6 +41,10 @@ func (p *PgStore) AppendObservation(s *Snapshot, in ObservationInput) (Observati
 			return ObservationRef{}, err
 		}
 	}
+	in, _, okey, err := p.resolveTx(ctx, tx, in)
+	if err != nil {
+		return ObservationRef{}, err
+	}
 	ref, ok, err := p.reuseTx(ctx, tx, s, in, okey)
 	if err != nil {
 		return ObservationRef{}, err
@@ -52,8 +55,21 @@ func (p *PgStore) AppendObservation(s *Snapshot, in ObservationInput) (Observati
 	return ref, tx.Commit(ctx)
 }
 
+// resolveTx — 잠금을 잡은 트랜잭션에서 받은 결과를 저장된 행에 맞추고([resolveAliases]) 묶음 요약·관측 키를 낸다.
+func (p *PgStore) resolveTx(ctx context.Context, tx pgx.Tx, in ObservationInput) (ObservationInput, string, string, error) {
+	resolved, err := resolveAliases(in.Sources, func(rule, hash string) (*SourceResult, error) {
+		return p.sourceResult(ctx, tx, rule, hash)
+	})
+	if err != nil {
+		return in, "", "", err
+	}
+	in.Sources = resolved
+	skey := SourcesKey(in.Sources)
+	return in, skey, ObservationKey(skey, in.ProcessingKey), nil
+}
+
 // appendObservationTx — 한 트랜잭션의 시도. 같은 관측 키가 유일 인덱스에 걸리면 롤백하고 errObservationExists다.
-func (p *PgStore) appendObservationTx(ctx context.Context, s *Snapshot, in ObservationInput, skey, okey string) (ObservationRef, error) {
+func (p *PgStore) appendObservationTx(ctx context.Context, s *Snapshot, in ObservationInput) (ObservationRef, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return ObservationRef{}, err
@@ -63,6 +79,10 @@ func (p *PgStore) appendObservationTx(ctx context.Context, s *Snapshot, in Obser
 		if err := p.lockNode(ctx, tx, s.NodeID); err != nil {
 			return ObservationRef{}, err
 		}
+	}
+	in, skey, okey, err := p.resolveTx(ctx, tx, in)
+	if err != nil {
+		return ObservationRef{}, err // 충돌이면 롤백한다 — 그 노드의 원천 결과·스냅샷·관측 어느 것도 쓰지 않는다
 	}
 	if ref, ok, err := p.reuseTx(ctx, tx, s, in, okey); err != nil || ok {
 		if err != nil {
@@ -291,10 +311,19 @@ func (p *PgStore) ObservationAttempts(seq int64) ([]LoadAttempt, error) {
 }
 
 func (p *PgStore) SourceResult(hashRule, hash string) (*SourceResult, error) {
+	return p.sourceResult(context.Background(), p.pool, hashRule, hash)
+}
+
+// rowQuerier — 풀과 트랜잭션이 함께 만족한다.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (p *PgStore) sourceResult(ctx context.Context, q rowQuerier, hashRule, hash string) (*SourceResult, error) {
 	var s SourceResult
 	var at *time.Time
 	var rj []byte
-	err := p.pool.QueryRow(context.Background(), `
+	err := q.QueryRow(ctx, `
 		SELECT hash_rule, result_hash, node_id, coalesce(collector_id,''), collected_at, first_stored_at, result
 		FROM pqcota_source_results WHERE org=$1 AND hash_rule=$2 AND result_hash=$3`, p.org, hashRule, hash).
 		Scan(&s.HashRule, &s.Hash, &s.NodeID, &s.CollectorID, &at, &s.StoredAt, &rj)

@@ -227,6 +227,16 @@ func main() {
 			fmt.Printf("  ⚠ collision: node_id %s points at several machines → %v (suspect a re-image or a mislabel)\n", c.Key, c.Members)
 		}
 	}
+	// 원천 결과 충돌: 그 노드는 아무것도 쓰지 않았다. 다른 노드는 적재했지만 명령은 실패로 끝낸다.
+	for _, c := range rep.SourceConflicts {
+		fmt.Fprintf(os.Stderr, "ingest: %s — nothing was written for this node; the other nodes were loaded\n", c.Message)
+		if c.RecordErr != "" {
+			fmt.Fprintf(os.Stderr, "ingest: could not record the source-conflict rejection for node %s: %s\n", c.Node, c.RecordErr)
+		}
+	}
+	if len(rep.SourceConflicts) > 0 {
+		os.Exit(1)
+	}
 }
 
 func openStore() (history.Store, func(), bool) {

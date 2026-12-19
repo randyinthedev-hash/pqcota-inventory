@@ -121,7 +121,7 @@ func ledger(t *testing.T, st history.Store) history.ObservationLedger {
 }
 
 func hashOf(r *discoveryv1.CollectionResult) string {
-	return fmt.Sprintf("%x", sha256.Sum256(sign.Canonical(r)))
+	return fmt.Sprintf("%x", sha256.Sum256(sign.CanonicalV2(r)))
 }
 
 // P1·P2·P7: 묶음 A를 적재하면 관측 1행·원천 결과 N건. 같은 A를 다시 적재하면 새 관측 없이 같은 관측을 돌려주고(시도는

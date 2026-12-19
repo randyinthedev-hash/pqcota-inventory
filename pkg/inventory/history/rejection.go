@@ -22,6 +22,9 @@ const (
 	RejectOffScope RejectionKind = "off-scope"
 	// RejectIdentity — node_id ↔ 머신 지문의 중복·충돌(§1.4).
 	RejectIdentity RejectionKind = "identity"
+	// RejectSourceConflict — 이을 저장된 원천 결과와 해시는 같은데 내용이 다른 결과를 받았다([ErrSourceConflict]).
+	// 그 노드의 적재는 통째로 되돌린 뒤에 남긴다.
+	RejectSourceConflict RejectionKind = "source-conflict"
 )
 
 // Rejection — 받지 않은 사실의 기록.
@@ -38,7 +41,8 @@ type Rejection struct {
 	CollectorID   string
 	Kind          RejectionKind
 	Reason        string
-	CanonicalHash string // sign.Canonical의 지문. 원문 대신 남긴다
+	CanonicalHash string // 결과의 해시(HashRule의 규칙). 원문 대신 남긴다
+	HashRule      string // CanonicalHash의 규칙. v0.26.0까지 남긴 행은 ResultHashRuleV1이다
 	At            time.Time
 }
 
@@ -55,14 +59,17 @@ CREATE TABLE IF NOT EXISTS pqcota_rejections (
     at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_pqcota_rej_org ON pqcota_rejections(org, at DESC);
+-- v0.26.1: 지문의 규칙. 그전 행의 지문은 v1 규칙이다(지문이 없는 행은 비워 둔다).
+ALTER TABLE pqcota_rejections ADD COLUMN IF NOT EXISTS hash_rule TEXT NOT NULL DEFAULT '';
+UPDATE pqcota_rejections SET hash_rule='pqcota-result-canonical/v1' WHERE hash_rule='' AND canonical_hash<>'';
 `
 
 // AppendRejection — 받지 않은 사실을 남긴다. 조직은 핸들에서 온다.
 func (p *PgStore) AppendRejection(r Rejection) error {
 	_, err := p.pool.Exec(context.Background(),
-		`INSERT INTO pqcota_rejections(org,node_id,collector_id,kind,reason,canonical_hash)
-		 VALUES($1,$2,$3,$4,$5,$6)`,
-		p.org, r.NodeID, r.CollectorID, string(r.Kind), r.Reason, r.CanonicalHash)
+		`INSERT INTO pqcota_rejections(org,node_id,collector_id,kind,reason,canonical_hash,hash_rule)
+		 VALUES($1,$2,$3,$4,$5,$6,$7)`,
+		p.org, r.NodeID, r.CollectorID, string(r.Kind), r.Reason, r.CanonicalHash, r.HashRule)
 	return err
 }
 
@@ -72,7 +79,7 @@ func (p *PgStore) Rejections(limit int) ([]Rejection, error) {
 		limit = 100
 	}
 	rows, err := p.pool.Query(context.Background(),
-		`SELECT seq,node_id,collector_id,kind,reason,canonical_hash,at FROM pqcota_rejections
+		`SELECT seq,node_id,collector_id,kind,reason,canonical_hash,hash_rule,at FROM pqcota_rejections
 		 WHERE org=$1 ORDER BY seq DESC LIMIT $2`, p.org, limit)
 	if err != nil {
 		return nil, err
@@ -82,7 +89,7 @@ func (p *PgStore) Rejections(limit int) ([]Rejection, error) {
 	for rows.Next() {
 		var r Rejection
 		var kind string
-		if err := rows.Scan(&r.Seq, &r.NodeID, &r.CollectorID, &kind, &r.Reason, &r.CanonicalHash, &r.At); err != nil {
+		if err := rows.Scan(&r.Seq, &r.NodeID, &r.CollectorID, &kind, &r.Reason, &r.CanonicalHash, &r.HashRule, &r.At); err != nil {
 			return nil, err
 		}
 		r.Kind = RejectionKind(kind)

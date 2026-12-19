@@ -52,7 +52,7 @@ func srEdgesOnly(node string) *discoveryv1.CollectionResult {
 }
 
 func srHash(res *discoveryv1.CollectionResult) string {
-	s := sha256.Sum256(sign.Canonical(res))
+	s := sha256.Sum256(sign.CanonicalV2(res))
 	return hex.EncodeToString(s[:])
 }
 
@@ -215,7 +215,7 @@ func TestSourceResultMissingAndUnknownRule(t *testing.T) {
 		}
 	}
 	out := filepath.Join(t.TempDir(), "x")
-	err := writeSourceResult(other, "pqcota-result-canonical/v2", srHash(res), partResult, out, &bytes.Buffer{})
+	err := writeSourceResult(other, "pqcota-result-canonical/v3", srHash(res), partResult, out, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "not one this version can check") {
 		t.Errorf("X9: err=%v", err)
 	}
@@ -263,7 +263,7 @@ func TestSourceResultArguments(t *testing.T) {
 			t.Errorf("%s: exit %d (%q)", name, code, errOut)
 		}
 	}
-	code, _, errOut := runInventory(t, unreachable, "-source-result", "pqcota-result-canonical/v2:"+h, "-out", out)
+	code, _, errOut := runInventory(t, unreachable, "-source-result", "pqcota-result-canonical/v3:"+h, "-out", out)
 	if code != 1 || !strings.Contains(errOut, "not one this version can check") || strings.Contains(errOut, "connect") {
 		t.Errorf("unknown rule: exit %d %q", code, errOut)
 	}
@@ -360,5 +360,29 @@ func TestSourceResultPostgres(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(existing); string(b) != "mine" {
 		t.Errorf("X7: the existing file was changed: %q", b)
+	}
+}
+
+// S13: v0.26.0까지 v1 규칙으로 저장한 원천 결과도 그 규칙으로 꺼내고 대조한다. 규칙을 바꿔 부르면 없다고 한다.
+func TestSourceResultV1Row(t *testing.T) {
+	st, _ := history.NewMemStoreIn("acme")
+	res := srCollectorResult("n1")
+	v1 := sha256.Sum256(sign.Canonical(res))
+	h := hex.EncodeToString(v1[:])
+	src := history.ReceivedSource{SourceResult: history.SourceResult{HashRule: history.ResultHashRuleV1, Hash: h, NodeID: "n1", Result: res},
+		Receipts: []history.Receipt{{Verification: history.VerificationUnchecked, VerifyMode: history.VerifyModeNone, Copies: 1}}}
+	if _, err := st.AppendObservation(&history.Snapshot{ID: "s1", NodeID: "n1"}, history.ObservationInput{Sources: []history.ReceivedSource{src}}); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "cbom")
+	if err := writeSourceResult(st, history.ResultHashRuleV1, h, partCBOM, out, &bytes.Buffer{}); err != nil {
+		t.Fatalf("v1 row: %v", err)
+	}
+	if data, _ := os.ReadFile(out); string(data) != srCBOM {
+		t.Errorf("v1 row: cbom %q", data)
+	}
+	err := writeSourceResult(st, history.ResultHashRule, h, partCBOM, filepath.Join(t.TempDir(), "x"), &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "no source result") {
+		t.Errorf("the v1 hash under the v2 rule: %v", err)
 	}
 }

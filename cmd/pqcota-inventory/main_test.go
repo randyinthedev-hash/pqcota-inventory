@@ -347,7 +347,7 @@ func TestObservationsPostgres(t *testing.T) {
 		t.Fatalf("-observations: exit %d, %q %q", code, out, errOut)
 	}
 	code, out, errOut = runInventory(t, scoped, "-observation", strconv.FormatInt(seq, 10))
-	for _, want := range []string{"source results (1)", "network-collector", "pqcota-result-canonical/v1", "load attempts (2)",
+	for _, want := range []string{"source results (1)", "network-collector", "pqcota-result-canonical/v2", "load attempts (2)",
 		"created this observation", "returned this observation", "unchecked · none", "(load time, not observation time)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("-observation: missing %q in\n%s", want, out)

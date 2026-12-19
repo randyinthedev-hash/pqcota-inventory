@@ -4,6 +4,7 @@
 package history
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	discoveryv1 "github.com/randyinthedev-hash/pqcota-common/gen/pqcota/discovery/v1"
+	"github.com/randyinthedev-hash/pqcota-common/pkg/kernel/sign"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -23,9 +25,48 @@ import (
 //   - 서명 검증 사실은 원천 결과가 아니라 **적재 시도마다** 남긴다. 같은 내용은 서명이 달라도 같은 원천 결과다.
 //   - 멱등성은 보존 중인 관측에만 적용된다. 보존 정리로 지운 관측의 결과를 다시 적재하면 새 관측이 생긴다.
 
-// ResultHashRule — 원천 결과 해시의 정준화 규칙. result_hash = sha256(sign.Canonical(result)). sign.Canonical이
-// 덮는 범위가 바뀌면(계약에 필드가 더해지면) 같은 결과의 정준 바이트가 달라질 수 있으므로 판을 올린다.
-const ResultHashRule = "pqcota-result-canonical/v1"
+// ResultHashRule — 새로 받는 원천 결과의 해시 규칙(v0.26.1부터). result_hash = sha256(sign.CanonicalV2(result)).
+// 규칙 이름은 정준형의 판 표지와 같다. 정준형이 덮는 범위가 바뀌면 판을 올린다.
+const ResultHashRule = sign.CanonicalV2Format
+
+// ResultHashRuleV1 — v0.26.0까지의 해시 규칙. result_hash = sha256(sign.Canonical(result)). 이미 저장된 원천 결과의
+// 행은 이 규칙 그대로 둔다(다시 계산하지 않는다). 새로 받은 결과가 이 규칙의 행과 같은 결과면 그 행으로 잇는다
+// ([ReceivedSource.HashV1], [resolveAliases]).
+//
+// v1 정준형은 경계가 하나로 정해지지 않는 입력이 있어, 다른 결과가 같은 v1 해시를 가질 수 있다. 그래서 v1 해시만
+// 보고 같은 결과라고 하지 않는다.
+const ResultHashRuleV1 = "pqcota-result-canonical/v1"
+
+// ResultHash — 규칙 rule로 결과의 해시를 낸다. 모르는 규칙이면 오류다.
+func ResultHash(rule string, res *discoveryv1.CollectionResult) (string, error) {
+	switch rule {
+	case ResultHashRule:
+		return fmt.Sprintf("%x", sha256.Sum256(sign.CanonicalV2(res))), nil
+	case ResultHashRuleV1:
+		return fmt.Sprintf("%x", sha256.Sum256(sign.Canonical(res))), nil
+	}
+	return "", fmt.Errorf("unknown result hash rule %q", rule)
+}
+
+// ErrSourceConflict — 받은 결과가 이을 저장된 원천 결과와 해시는 같은데 내용(정준형 v2)이 다르다. 그 노드의 적재는
+// 하나도 쓰지 않는다. [errors.Is]로 가르고, 자세한 것은 [*SourceConflictError].
+var ErrSourceConflict = errors.New("a stored source result has the same hash but different content")
+
+// SourceConflictError — [ErrSourceConflict]의 자세한 내용. 키 값이나 결과 본문은 담지 않는다.
+type SourceConflictError struct {
+	NodeID   string
+	HashRule string // 저장된 행의 규칙
+	Hash     string // 저장된 행의 해시
+	StoredAt time.Time
+	Received *discoveryv1.CollectionResult // 충돌한 받은 결과(거부 기록에 지문을 남길 때 쓴다)
+}
+
+func (e *SourceConflictError) Error() string {
+	return fmt.Sprintf("node %s: stored first-received result differs under %s (hash %s, first stored %s)",
+		e.NodeID, e.HashRule, e.Hash, e.StoredAt.UTC().Format(time.RFC3339))
+}
+
+func (e *SourceConflictError) Unwrap() error { return ErrSourceConflict }
 
 // 검증 사실의 값.
 const (
@@ -71,6 +112,11 @@ func (r Receipt) key() string {
 type ReceivedSource struct {
 	SourceResult
 	Receipts []Receipt // 서로 다른 서명·검증 사실. [NormalizeSources]가 정렬한다
+
+	// HashV1 — 같은 결과의 v1 해시(sha256(sign.Canonical)). 비어 있지 않으면, HashRule이 [ResultHashRule]이고 그
+	// 해시의 행이 아직 없을 때 [ResultHashRuleV1] 행을 찾는 데 쓴다([resolveAliases]). 업그레이드 전에 받은 결과를
+	// 다시 적재해도 같은 원천 결과·관측으로 돌아가게 하려는 것이다. 저장하지 않는다.
+	HashV1 string
 }
 
 // Copies — 그 시도의 묶음에 이 결과가 모두 몇 번 있었나.
@@ -201,6 +247,42 @@ func NormalizeSources(in []ReceivedSource) (out []ReceivedSource, duplicates int
 	return out, duplicates
 }
 
+// resolveAliases — 받은 결과를 저장된 원천 결과 행에 맞춘다. **노드 잠금 안에서, 관측 키를 만들기 전에** 부른다.
+//
+// 결과마다: 규칙 [ResultHashRule]의 행이 이미 있으면 그 행으로 잇는다. 없고, [ResultHashRuleV1]·HashV1의 행이 있으면
+// 받은 결과를 그 v1 행으로 잇는다(HashRule·Hash를 바꾼다). 어느 쪽이든 **저장된 결과와 받은 결과를 정준형 v2로
+// 맞대어** 다르면 [*SourceConflictError]다 — 해시가 같다는 것만으로 같은 결과라고 하지 않는다(v1 해시는 다른 결과가
+// 같을 수 있고, 저장된 행이 바뀌었을 수도 있다). 둘 다 없으면 새 v2 행이 된다.
+//
+// 끝에 다시 [NormalizeSources]로 모으고 정렬한다. 그래서 v1 행으로 돌아간 결과와 v2 결과가 섞인 묶음도 업그레이드
+// 전과 같은 관측 키가 된다.
+func resolveAliases(in []ReceivedSource, lookup func(rule, hash string) (*SourceResult, error)) ([]ReceivedSource, error) {
+	out := make([]ReceivedSource, 0, len(in))
+	for _, src := range in {
+		if src.HashRule == ResultHashRule {
+			row, err := lookup(ResultHashRule, src.Hash)
+			if err != nil {
+				return nil, err
+			}
+			if row == nil && src.HashV1 != "" {
+				if row, err = lookup(ResultHashRuleV1, src.HashV1); err != nil {
+					return nil, err
+				}
+			}
+			if row != nil {
+				if !bytes.Equal(sign.CanonicalV2(row.Result), sign.CanonicalV2(src.Result)) {
+					return nil, &SourceConflictError{NodeID: src.NodeID, HashRule: row.HashRule, Hash: row.Hash,
+						StoredAt: row.StoredAt, Received: src.Result}
+				}
+				src.HashRule, src.Hash = row.HashRule, row.Hash
+			}
+		}
+		out = append(out, src)
+	}
+	out, _ = NormalizeSources(out)
+	return out, nil
+}
+
 // obsProvenance — 관측 행에 함께 쓰는 출처 열.
 type obsProvenance struct {
 	observationKey, processingKey, sourcesKey string
@@ -261,6 +343,13 @@ func (m *MemStore) AppendObservation(s *Snapshot, in ObservationInput) (Observat
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.ledger.init()
+	resolved, err := resolveAliases(in.Sources, func(rule, hash string) (*SourceResult, error) {
+		return m.ledger.sources[rule+"\x00"+hash], nil
+	})
+	if err != nil {
+		return ObservationRef{}, err
+	}
+	in.Sources = resolved
 	now := time.Now().UTC()
 	skey := SourcesKey(in.Sources)
 	okey := ObservationKey(skey, in.ProcessingKey)

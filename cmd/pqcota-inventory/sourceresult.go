@@ -18,7 +18,6 @@ import (
 
 	"google.golang.org/protobuf/encoding/protojson"
 
-	"github.com/randyinthedev-hash/pqcota-common/pkg/kernel/sign"
 	"github.com/randyinthedev-hash/pqcota-inventory/pkg/inventory/history"
 	"github.com/randyinthedev-hash/pqcota-inventory/pkg/inventory/sourceevidence/view"
 )
@@ -51,9 +50,9 @@ func sourceResultRef(ref string) (rule, hash string, err error) {
 
 // checkHashRule — 다시 잴 수 있는 규칙만 받는다. 모르는 규칙의 결과를 해시 대조 없이 내보내지 않는다.
 func checkHashRule(rule string) error {
-	if rule != history.ResultHashRule {
-		return fmt.Errorf("hash rule %q is not one this version can check (it checks %s only) — nothing written",
-			view.Safe(rule), history.ResultHashRule)
+	if rule != history.ResultHashRule && rule != history.ResultHashRuleV1 {
+		return fmt.Errorf("hash rule %q is not one this version can check (it checks %s and %s) — nothing written",
+			view.Safe(rule), history.ResultHashRule, history.ResultHashRuleV1)
 	}
 	return nil
 }
@@ -75,8 +74,11 @@ func writeSourceResult(led history.ObservationLedger, rule, hash, part, out stri
 		return fmt.Errorf("no source result %s:%s in this organization — results loaded before v0.21.0 were not kept, "+
 			"and pqcota-prune removes the source results of the observations it deletes", rule, hash)
 	}
-	sum := sha256.Sum256(sign.Canonical(sr.Result))
-	if got := hex.EncodeToString(sum[:]); got != hash {
+	got, err := history.ResultHash(rule, sr.Result)
+	if err != nil {
+		return err
+	}
+	if got != hash {
 		return fmt.Errorf("the stored result does not match its hash (got %s) — %w", got, errNotWritten)
 	}
 

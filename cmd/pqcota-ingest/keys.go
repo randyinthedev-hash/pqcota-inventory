@@ -281,6 +281,8 @@ func checkKeys(w io.Writer, results []*discoveryv1.CollectionResult, k verifyKey
 			case fp != "-":
 			case !signed:
 				verdict = "reject: " + sign.ErrNoSignature.Error()
+			case sign.CheckFormat(r) != nil:
+				verdict = "reject: " + sign.CheckFormat(r).Error()
 			default:
 				verdict = "reject: signature does not match any listed key"
 			}
@@ -298,10 +300,7 @@ func checkKeys(w io.Writer, results []*discoveryv1.CollectionResult, k verifyKey
 		default:
 			reject++
 		}
-		yn := "no"
-		if signed {
-			yn = "yes"
-		}
+		yn := signedForm(env.GetSignature())
 		fmt.Fprintf(w, "%-4d %-22s %-28s %-7s %-20s %s\n", i+1, env.GetCollectorId(), env.GetTargetNodeId(), yn, fp, verdict)
 	}
 	fmt.Fprintf(w, "\n%d results: accept %d · reject %d · unverified %d\n", len(results), accept, reject, unverified)
@@ -312,6 +311,19 @@ func checkKeys(w io.Writer, results []*discoveryv1.CollectionResult, k verifyKey
 		return 1
 	}
 	return 0
+}
+
+// signedForm — 서명 칸: 정준형의 판(v2·v1), 없음(no), 모르는 꼴(?). v1은 v0.26.0 이하 수집기가 낸 서명이다.
+func signedForm(sig string) string {
+	switch {
+	case sig == "":
+		return "no"
+	case strings.HasPrefix(sig, sign.PrefixV2):
+		return "v2"
+	case strings.HasPrefix(sig, sign.Prefix):
+		return "v1"
+	}
+	return "?"
 }
 
 // matchAny — 결합 설정 전체에서 서명이 맞는 키와 그 키를 등록한 ID. 자기 ID를 먼저 본다.

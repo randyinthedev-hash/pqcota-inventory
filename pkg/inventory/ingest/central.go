@@ -42,6 +42,17 @@ type IngestReport struct {
 	Nodes        []string           // 저장된 노드
 	Notes        []string           // off-scope/거부 사유
 	Conflicts    []IdentityConflict // node_id↔지문 중복/충돌(사용자 입력 검증, §1.4)
+	// SourceConflicts — 이을 저장된 원천 결과와 해시는 같은데 내용이 다른 결과를 받아, 적재를 통째로 되돌린 노드.
+	// 다른 노드는 계속 적재한다. 하나라도 있으면 적재 명령은 실패(종료 1)로 끝낸다.
+	SourceConflicts []SourceConflict
+}
+
+// SourceConflict — 원천 결과 충돌로 되돌린 노드 하나.
+type SourceConflict struct {
+	Node    string
+	Message string // [history.SourceConflictError]의 문장(규칙·해시·최초 저장 시각)
+	// RecordErr — 거부 기록(source-conflict)을 남기지 못했으면 그 사유. 남길 곳이 없으면 비어 있다.
+	RecordErr string
 }
 
 // RejectionStore — 받지 않은 사실을 남기는 곳. [history.Store]에 메서드를 더하지 않고 **별도
@@ -216,9 +227,13 @@ func IngestWith(results []*discoveryv1.CollectionResult, o IngestOptions) (*Inge
 			rep.Unverified++
 			o.record(rep, res, node, history.RejectUnverified, "no public key to verify with — the signature was not checked")
 		} else if !verifySig(res) {
+			reason := "signature verification failed (§2.6)"
+			if err := sign.CheckFormat(res); err != nil && !errors.Is(err, sign.ErrNoSignature) {
+				reason = "signature not accepted — " + err.Error() // v1 서명인데 경계가 하나로 정해지지 않는다(필드 경로)
+			}
 			rep.Rejected++
-			rep.Notes = append(rep.Notes, node+": signature verification failed → rejected (§2.6)")
-			o.record(rep, res, node, history.RejectSignature, "signature verification failed (§2.6)")
+			rep.Notes = append(rep.Notes, node+": "+reason+" → rejected")
+			o.record(rep, res, node, history.RejectSignature, reason)
 			continue
 		}
 		if _, ok := byNode[node]; !ok {
@@ -236,6 +251,17 @@ func IngestWith(results []*discoveryv1.CollectionResult, o IngestOptions) (*Inge
 		rep.Duplicates += dups
 		snap, ref, err := normalize.NormalizeObserved(snapID, node, rulesetVersion, store, assetPolicy,
 			history.ObservationInput{Sources: sources})
+		var conflict *history.SourceConflictError
+		if errors.As(err, &conflict) {
+			// 그 노드의 트랜잭션은 이미 롤백됐다 — 원천 결과·스냅샷·관측 어느 것도 쓰지 않았다. 거부 기록은 그 뒤에
+			// 따로 남긴다(같은 트랜잭션에 쓰면 함께 사라진다). 다른 노드는 계속 적재한다.
+			c := SourceConflict{Node: node, Message: conflict.Error()}
+			if rerr := o.recordErr(conflict.Received, node, history.RejectSourceConflict, conflict.Error()); rerr != nil {
+				c.RecordErr = rerr.Error()
+			}
+			rep.SourceConflicts = append(rep.SourceConflicts, c)
+			continue
+		}
 		if err != nil {
 			return rep, err
 		}
@@ -258,18 +284,20 @@ func IngestWith(results []*discoveryv1.CollectionResult, o IngestOptions) (*Inge
 	return rep, nil
 }
 
-// received — 받은 결과 하나를 원천 결과로. 해시는 sign.Canonical(서명 필드만 뺀 수집기의 주장 전부)의 SHA-256이고,
-// 거절 기록과 같은 값이다. 검증 사실(받은 서명, 검증 여부·방식, 맞은 키의 지문)은 이 적재 시도의 것이다.
+// received — 받은 결과 하나를 원천 결과로. 해시는 sign.CanonicalV2(서명 필드만 뺀 수집기의 주장 전부)의 SHA-256이고
+// (규칙 history.ResultHashRule), 거절 기록과 같은 값이다. v1 해시(HashV1)도 함께 들고 간다 — 업그레이드 전에 저장된
+// 같은 결과의 행을 찾는 데만 쓴다. 검증 사실(받은 서명, 검증 여부·방식, 맞은 키의 지문)은 이 적재 시도의 것이다.
 func (o IngestOptions) received(res *discoveryv1.CollectionResult, node, mode string) history.ReceivedSource {
 	env := res.GetEnvelope()
 	src := history.ReceivedSource{
 		SourceResult: history.SourceResult{
 			HashRule:    history.ResultHashRule,
-			Hash:        fmt.Sprintf("%x", sha256.Sum256(sign.Canonical(res))),
+			Hash:        fmt.Sprintf("%x", sha256.Sum256(sign.CanonicalV2(res))),
 			NodeID:      node,
 			CollectorID: env.GetCollectorId(),
 			Result:      res,
 		},
+		HashV1: fmt.Sprintf("%x", sha256.Sum256(sign.Canonical(res))),
 	}
 	if ts := env.GetCollectedAt(); ts != nil && ts.IsValid() && !ts.AsTime().IsZero() {
 		src.CollectedAt = ts.AsTime().UTC()
@@ -335,17 +363,24 @@ const declaredKind = "declared"
 // 남기다 실패해도 적재를 멈추지 않는다 — 기록을 못 남긴 것 때문에 관측까지 잃으면 손해가 크다.
 // 대신 못 남겼다는 사실을 리포트에 적는다. 표시 없이 사라지게 두지 않는 것이 이 기록의 목적이다.
 func (o IngestOptions) record(rep *IngestReport, res *discoveryv1.CollectionResult, node string, kind history.RejectionKind, reason string) {
+	if err := o.recordErr(res, node, kind, reason); err != nil {
+		rep.Notes = append(rep.Notes, "could not record the rejection: "+err.Error())
+	}
+}
+
+// recordErr — [IngestOptions.record]의 본체. 남기지 못하면 그 오류를 돌려준다. 지문은 새 규칙(v2)으로 남기고 규칙
+// 이름을 함께 적는다.
+func (o IngestOptions) recordErr(res *discoveryv1.CollectionResult, node string, kind history.RejectionKind, reason string) error {
 	if o.Rejections == nil {
-		return
+		return nil
 	}
 	r := history.Rejection{NodeID: node, Kind: kind, Reason: reason}
 	if res != nil {
 		r.CollectorID = res.GetEnvelope().GetCollectorId()
-		r.CanonicalHash = fmt.Sprintf("%x", sha256.Sum256(sign.Canonical(res)))
+		r.HashRule = history.ResultHashRule
+		r.CanonicalHash = fmt.Sprintf("%x", sha256.Sum256(sign.CanonicalV2(res)))
 	}
-	if err := o.Rejections.AppendRejection(r); err != nil {
-		rep.Notes = append(rep.Notes, "could not record the rejection: "+err.Error())
-	}
+	return o.Rejections.AppendRejection(r)
 }
 
 // IngestCBOM — 외부 도구(CBOMkit/CipherIQ 등)가 낸 CycloneDX를 수신해 히스토리에 적재한다(SV-2·SD-7).
