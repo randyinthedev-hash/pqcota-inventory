@@ -19,7 +19,7 @@ PQCOTA_DSN='postgres://pqcota_schema@db.example:5432/pqcota' pqcota-records -ini
 - 둘 다 **한 트랜잭션**으로 돕니다. 어느 단계든 실패하면 아무것도 바뀌지 않고 종료 상태 1로 끝납니다. 마지막 줄 `schema ready: …`는 모든 테이블을 만들고 확인한 뒤에만 나옵니다.
 - 변경을 커밋하는 도중 연결이 끊기면 변경이 반영됐는지 알 수 없습니다. 그렇게 알리고 종료 상태 1로 끝납니다. 연결을 복구한 뒤 다시 실행합니다. 다시 실행해도 문제없습니다.
 - 다시 실행하면 있던 테이블과 데이터는 그대로 두고, 새 판에 필요한 것만 더합니다.
-- **v0.28.0으로 올린 뒤에는 다시 실행합니다.** 이 판은 이력 복원용 테이블 둘(`pqcota_observation_restores`, `pqcota_restore_closures`)을 더합니다. 테이블이 생기기 전에는 조회 명령과 쓰는 명령이 멈추고 `-init-schema`를 실행하라고 안내합니다.
+- **v0.28.0으로 올린 뒤에는 다시 실행합니다.** 이 판은 이력 복원용 테이블 둘(`pqcota_observation_restores`, `pqcota_restore_closures`)을 더합니다. 테이블이 생기기 전에는 조회 명령과 쓰는 명령이 멈추고 `-init-schema`를 실행하라고 안내합니다. v0.28.0부터 `pqcota-inventory -init-schema`가 다루는 테이블은 모두 17개입니다. 빈 데이터베이스에서는 `schema ready: 17 created, 0 already present`라고 알립니다.
 - `PQCOTA_AUTO_DDL`은 보지 않습니다. `PQCOTA_DSN` 없이 실행하거나 조회 옵션·인자와 함께 쓰면, 접속하지 않고 종료 상태 2로 거부합니다.
 
 **조회 명령은 테이블을 만들지 않습니다**(`pqcota-inventory`, `pqcota-source-evidence`, `pqcota-records`). 테이블이나 열이 없으면 멈추고 `-init-schema`를 실행하라고 안내합니다. 계정에 권한이 없으면 어느 권한인지 알려 주고, 초기화를 권하지 않습니다.
