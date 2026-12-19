@@ -52,6 +52,9 @@ func RenderObservations(node string, obs []history.Observation) string {
 		if o.ReprocessOf != 0 {
 			note = append(note, fmt.Sprintf("reprocessing of %d (other ruleset or asset policy)", o.ReprocessOf))
 		}
+		if !o.RestoredAt.IsZero() {
+			note = append(note, fmt.Sprintf("restored %s (observation %d of the original history)", ts(o.RestoredAt), o.OriginalSeq))
+		}
 		fmt.Fprintf(&b, "  %-6d %-20s %-26s %-7d %-41s %-9d %s\n", o.Seq, ts(o.LoadedAt), o.SnapshotID, o.Sources, collected, o.Attempts, strings.Join(note, "; "))
 	}
 	return b.String()
@@ -64,6 +67,11 @@ func RenderObservation(o *history.Observation, sources []history.SourceResult, a
 	fmt.Fprintf(&b, "  loaded %s (load time, not observation time)\n", ts(o.LoadedAt))
 	if o.ReprocessOf != 0 {
 		fmt.Fprintf(&b, "  reprocessing of observation %d — the same source results under another ruleset or asset policy\n", o.ReprocessOf)
+	}
+	if !o.RestoredAt.IsZero() {
+		// 복원한 관측(v0.28.0): 시각과 검증 사실은 보존본에 적힌 그대로다. 복원은 서명을 다시 검증하지 않는다.
+		fmt.Fprintf(&b, "  restored %s from a kept copy — observation %d of the original history; the times and verification results\n", ts(o.RestoredAt), o.OriginalSeq)
+		b.WriteString("  below are as recorded there, not checked again\n")
 	}
 	if o.ObservationKey == "" {
 		b.WriteString("  no source record: this observation was loaded before v0.21.0\n")
@@ -84,6 +92,9 @@ func RenderObservation(o *history.Observation, sources []history.SourceResult, a
 		what := "created this observation"
 		if a.Outcome == history.OutcomeReused {
 			what = "same results under the same conditions — returned this observation"
+		}
+		if !o.RestoredAt.IsZero() && !a.At.After(o.RestoredAt) {
+			what += " (recorded before the restore)"
 		}
 		fmt.Fprintf(&b, "    #%d %s %s\n", a.ID, ts(a.At), what)
 		for _, s := range a.Sources {

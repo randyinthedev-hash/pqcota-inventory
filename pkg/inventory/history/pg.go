@@ -151,6 +151,22 @@ CREATE INDEX IF NOT EXISTS idx_pqcota_attsrc_result ON pqcota_load_attempt_sourc
 ALTER TABLE pqcota_retention_events ADD COLUMN IF NOT EXISTS source_results INT NOT NULL DEFAULT 0;
 ALTER TABLE pqcota_retention_events ADD COLUMN IF NOT EXISTS source_links   INT NOT NULL DEFAULT 0;
 ALTER TABLE pqcota_retention_events ADD COLUMN IF NOT EXISTS load_attempts  INT NOT NULL DEFAULT 0;
+-- 복원한 관측(v0.28.0, pqcota#11). 보존본에서 되살린 관측 하나에 한 행이다. 보통 적재가 만든 관측에는 행이 없다.
+-- original_seq = 원래 이력의 관측 번호(노드마다 복원 순서를 이것으로 본다). first/last_attempt_id = 그 복원이 쓴
+-- 적재 시도의 범위(같은 관측을 다시 복원할 때의 비교와, 복원 뒤 보통 적재가 있었는지를 이것으로 본다).
+-- 기존 표에 열을 더하지 않고 새 표로 둔다. 알려진 스키마 교착 꼴(같은 표에 인덱스 뒤 열 추가)을 늘리지 않으려는 것이다.
+CREATE TABLE IF NOT EXISTS pqcota_observation_restores (
+    org              TEXT NOT NULL,
+    observation_seq  BIGINT NOT NULL,
+    node_id          TEXT NOT NULL,
+    original_seq     BIGINT NOT NULL,
+    first_attempt_id BIGINT NOT NULL,
+    last_attempt_id  BIGINT NOT NULL,
+    restored_at      TIMESTAMPTZ NOT NULL,
+    before_retention BOOLEAN NOT NULL DEFAULT false,
+    PRIMARY KEY (org, observation_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_pqcota_restore_node ON pqcota_observation_restores(org, node_id, original_seq);
 `
 
 // PgStore — Postgres append-only 히스토리(§2.4⑥ 영속화, §1.2 원본 불변).
@@ -276,11 +292,16 @@ func (p *PgStore) snapshotTx(ctx context.Context, tx pgx.Tx, s *Snapshot) error 
 		return err
 	}
 
-	// seq·created_at은 DB가 부여한다 — RETURNING으로 되받아 호출자의 스냅샷에 채운다.
+	return p.insertSnapshotTx(ctx, tx, s, fj, cj, ej, hash, hashV1, nil)
+}
+
+// insertSnapshotTx — 스냅샷 행 하나를 쓴다. at이 nil이면 created_at은 DB가 부여한다(clock_timestamp). 복원은 원래
+// 시각을 넘긴다. seq·created_at은 RETURNING으로 되받아 호출자의 스냅샷에 채운다.
+func (p *PgStore) insertSnapshotTx(ctx context.Context, tx pgx.Tx, s *Snapshot, fj, cj, ej []byte, hash, hashV1 string, at *time.Time) error {
 	if err := tx.QueryRow(ctx,
 		`INSERT INTO pqcota_snapshots(org,id,node_id,ruleset_ver,findings,completeness,edges,content_hash,excluded_by_scope,content_hash_v1,created_at)
-		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp()) RETURNING seq, created_at`,
-		p.org, s.ID, s.NodeID, s.RulesetVersion, fj, cj, ej, hash, s.ExcludedByScope, hashV1).Scan(&s.Seq, &s.CreatedAt); err != nil {
+		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,coalesce($11::timestamptz, clock_timestamp())) RETURNING seq, created_at`,
+		p.org, s.ID, s.NodeID, s.RulesetVersion, fj, cj, ej, hash, s.ExcludedByScope, hashV1, at).Scan(&s.Seq, &s.CreatedAt); err != nil {
 		return err
 	}
 	s.Created = true

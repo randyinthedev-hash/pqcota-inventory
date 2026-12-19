@@ -196,11 +196,19 @@ func (p *PgStore) reuseTx(ctx context.Context, tx pgx.Tx, s *Snapshot, in Observ
 }
 
 func (p *PgStore) attemptTx(ctx context.Context, tx pgx.Tx, node string, seq int64, outcome string, sources []ReceivedSource) error {
+	_, err := p.attemptAtTx(ctx, tx, node, seq, outcome, sources, nil)
+	return err
+}
+
+// attemptAtTx — 적재 시도 하나와 그 받은 꼴들을 쓰고 시도 id를 돌려준다. at이 nil이면 시각은 clock_timestamp()이고,
+// 복원은 원래 시각을 넘긴다.
+func (p *PgStore) attemptAtTx(ctx context.Context, tx pgx.Tx, node string, seq int64, outcome string, sources []ReceivedSource, at *time.Time) (int64, error) {
 	var id int64
 	if err := tx.QueryRow(ctx,
-		`INSERT INTO pqcota_load_attempts(org,node_id,observation_seq,attempted_at,outcome) VALUES($1,$2,$3,clock_timestamp(),$4) RETURNING id`,
-		p.org, node, seq, outcome).Scan(&id); err != nil {
-		return err
+		`INSERT INTO pqcota_load_attempts(org,node_id,observation_seq,attempted_at,outcome)
+		 VALUES($1,$2,$3,coalesce($5::timestamptz, clock_timestamp()),$4) RETURNING id`,
+		p.org, node, seq, outcome, at).Scan(&id); err != nil {
+		return 0, err
 	}
 	// 원천 결과마다, 받은 꼴(서명·검증 사실)마다 한 행이다. receipt_no는 [NormalizeSources]가 정렬한 순서다.
 	for _, src := range sources {
@@ -213,11 +221,11 @@ func (p *PgStore) attemptTx(ctx context.Context, tx pgx.Tx, node string, seq int
 				`INSERT INTO pqcota_load_attempt_sources(org,attempt_id,hash_rule,result_hash,receipt_no,copies,signature,verification,verify_mode,key_fingerprint)
 				 VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,''),$8,$9,NULLIF($10,''))`,
 				p.org, id, src.HashRule, src.Hash, n, copies, rc.Signature, rc.Verification, rc.VerifyMode, rc.KeyFingerprint); err != nil {
-				return err
+				return 0, err
 			}
 		}
 	}
-	return nil
+	return id, nil
 }
 
 // Observations — ObservationLedger. 출처 없이 쓴 옛 행도 함께 낸다(출처 열이 빈 채로).
@@ -242,8 +250,10 @@ func (p *PgStore) observationsWhere(cond string, arg any) ([]Observation, error)
 		          ON r.org=l.org AND r.hash_rule=l.hash_rule AND r.result_hash=l.result_hash WHERE l.org=o.org AND l.observation_seq=o.seq),
 		       (SELECT max(r.collected_at) FROM pqcota_observation_sources l JOIN pqcota_source_results r
 		          ON r.org=l.org AND r.hash_rule=l.hash_rule AND r.result_hash=l.result_hash WHERE l.org=o.org AND l.observation_seq=o.seq),
-		       (SELECT count(*) FROM pqcota_load_attempts a WHERE a.org=o.org AND a.observation_seq=o.seq)
-		FROM pqcota_observations o WHERE o.org=$1 AND `+cond+` ORDER BY o.seq`, p.org, arg)
+		       (SELECT count(*) FROM pqcota_load_attempts a WHERE a.org=o.org AND a.observation_seq=o.seq),
+		       rs.restored_at, coalesce(rs.original_seq,0)
+		FROM pqcota_observations o LEFT JOIN pqcota_observation_restores rs ON rs.org=o.org AND rs.observation_seq=o.seq
+		WHERE o.org=$1 AND `+cond+` ORDER BY o.seq`, p.org, arg)
 	if err != nil {
 		return nil, err
 	}
@@ -251,10 +261,13 @@ func (p *PgStore) observationsWhere(cond string, arg any) ([]Observation, error)
 	var out []Observation
 	for rows.Next() {
 		var o Observation
-		var lo, hi *time.Time
+		var lo, hi, restored *time.Time
 		if err := rows.Scan(&o.Seq, &o.NodeID, &o.SnapshotID, &o.RulesetVersion, &o.LoadedAt,
-			&o.ObservationKey, &o.ProcessingKey, &o.ReprocessOf, &o.Sources, &lo, &hi, &o.Attempts); err != nil {
+			&o.ObservationKey, &o.ProcessingKey, &o.ReprocessOf, &o.Sources, &lo, &hi, &o.Attempts, &restored, &o.OriginalSeq); err != nil {
 			return nil, err
+		}
+		if restored != nil {
+			o.RestoredAt = restored.UTC()
 		}
 		if lo != nil {
 			o.CollectedMin = lo.UTC()
@@ -295,12 +308,16 @@ func (p *PgStore) ObservationSources(seq int64) ([]SourceResult, error) {
 }
 
 func (p *PgStore) ObservationAttempts(seq int64) ([]LoadAttempt, error) {
-	ctx := context.Background()
-	rows, err := p.pool.Query(ctx, `
+	return p.attemptsIn(context.Background(), p.pool, seq, 0, allAttempts)
+}
+
+// attemptsIn — 관측 seq의 적재 시도 가운데 id가 [lo, hi]인 것.
+func (p *PgStore) attemptsIn(ctx context.Context, q pgq, seq, lo, hi int64) ([]LoadAttempt, error) {
+	rows, err := q.Query(ctx, `
 		SELECT a.id, a.node_id, a.observation_seq, a.attempted_at, a.outcome,
 		       s.hash_rule, s.result_hash, s.copies, coalesce(s.signature,''), s.verification, s.verify_mode, coalesce(s.key_fingerprint,'')
 		FROM pqcota_load_attempts a JOIN pqcota_load_attempt_sources s ON s.org=a.org AND s.attempt_id=a.id
-		WHERE a.org=$1 AND a.observation_seq=$2 ORDER BY a.id, s.hash_rule, s.result_hash, s.receipt_no`, p.org, seq)
+		WHERE a.org=$1 AND a.observation_seq=$2 AND a.id BETWEEN $3 AND $4 ORDER BY a.id, s.hash_rule, s.result_hash, s.receipt_no`, p.org, seq, lo, hi)
 	if err != nil {
 		return nil, err
 	}
@@ -398,6 +415,7 @@ func (p *PgStore) pruneLedgerTx(ctx context.Context, tx pgx.Tx, seqs []int64, ap
 		`DELETE FROM pqcota_load_attempts WHERE org=$1 AND observation_seq = ANY($2)`,
 		`DELETE FROM pqcota_observation_sources WHERE org=$1 AND observation_seq = ANY($2)`,
 		`UPDATE pqcota_observations SET reprocess_of=NULL WHERE org=$1 AND reprocess_of = ANY($2)`,
+		`DELETE FROM pqcota_observation_restores WHERE org=$1 AND observation_seq = ANY($2)`,
 	} {
 		if _, err = tx.Exec(ctx, q, p.org, seqs); err != nil {
 			return

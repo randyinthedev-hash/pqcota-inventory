@@ -112,7 +112,7 @@ func runReturnSequence(t *testing.T, st obsStore) {
 	x1 := f.load("a", "X")
 	y := f.load("a", "Y")
 	x2 := f.load("a", "X")
-	if x2.Reused || x2.Seq == x1.Seq || x2.Seq <= y.Seq || x2.ObservationKey != history.ReturnObservationKey(baseKey("a", "X"), y.Seq) {
+	if x2.Reused || x2.Seq == x1.Seq || x2.Seq <= y.Seq || x2.ObservationKey != history.ReturnObservationKeyV2(baseKey("a", "X"), y.ObservationKey) {
 		t.Errorf("R1: the returned X must be a new observation under the return key: x1=%+v y=%+v x2=%+v", x1, y, x2)
 	}
 	if x1.ObservationKey != baseKey("a", "X") || y.ObservationKey != baseKey("a", "Y") {

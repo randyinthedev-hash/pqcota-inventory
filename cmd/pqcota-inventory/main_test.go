@@ -127,15 +127,15 @@ func TestQueryOnEmptyDatabaseThenInit(t *testing.T) {
 		t.Fatalf("-init-schema: exit %d, stderr %q", code, errOut)
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if last := lines[len(lines)-1]; last != "schema ready: 15 created, 0 already present" {
+	if last := lines[len(lines)-1]; last != "schema ready: 16 created, 0 already present" {
 		t.Fatalf("success line: %q", out)
 	}
-	if n := tables(); n != 15 {
+	if n := tables(); n != 16 {
 		t.Fatalf("tables after init: %d", n)
 	}
 
 	code, out, errOut = runInventory(t, scoped, "-init-schema")
-	if code != 0 || !strings.HasSuffix(strings.TrimSpace(out), "schema ready: 0 created, 15 already present") {
+	if code != 0 || !strings.HasSuffix(strings.TrimSpace(out), "schema ready: 0 created, 16 already present") {
 		t.Fatalf("second -init-schema: exit %d, %q %q", code, out, errOut)
 	}
 

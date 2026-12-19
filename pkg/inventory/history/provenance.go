@@ -162,6 +162,10 @@ type Observation struct {
 	CollectedMin   time.Time // 이어진 원천 결과들의 원래 관측 시각 범위(적힌 것만)
 	CollectedMax   time.Time
 	Attempts       int // 적재 시도 수
+
+	// 복원한 관측이면(v0.28.0, [ObservationRestorer]) 복원한 시각과 원래 이력의 관측 번호. 보통 적재 관측이면 zero·0이다.
+	RestoredAt  time.Time
+	OriginalSeq int64
 }
 
 // LoadAttempt — 적재 시도 하나.
@@ -202,8 +206,17 @@ func ObservationKey(sourcesKey, processingKey string) string {
 // ReturnObservationKey — 처리 전환 키(v0.27.0). 같은 원천 결과 묶음을 예전에 쓴 처리 조건으로 **되돌려** 처리할 때
 // 쓴다(X → Y → X의 마지막 X). 기본 키(base)는 첫 X의 관측이 이미 갖고 있으므로, 「노드의 가장 최근 관측 fromSeq에서
 // 이 조건으로 전환」을 키에 넣어 새 관측을 허용한다. 같은 전환을 동시에 하면 같은 키가 되어 유일 인덱스가 하나로 모은다.
+// v0.28.0부터 새 키는 [ReturnObservationKeyV2]로 만든다. 이 함수는 v0.27.0이 저장한 키를 복원 때 대조하는 데 쓴다.
 func ReturnObservationKey(base string, fromSeq int64) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("pqcota-observation-return/v1\n%s\x00%d", base, fromSeq))))
+}
+
+// ReturnObservationKeyV2 — 처리 전환 키 v2(v0.28.0). [ReturnObservationKey]와 같은 전환을 가리키되, 직전 관측의
+// **번호 대신 관측 키**(fromKey)를 넣는다. 관측 키는 노드 안에서 유일하고, 한 관측이 「노드의 가장 최근 관측」인 기간은
+// 한 번뿐이다(번호는 커지기만 하고, 재사용은 새 관측을 만들지 않는다). 그래서 같은 (기본 키, 직전 관측)은 같은 전환일
+// 때만 나오고, 번호를 새로 매기는 복원 뒤에도 새로 계산한 키가 복원한 옛 키와 우연히 같아지지 않는다(pqcota#11).
+func ReturnObservationKeyV2(base, fromKey string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte("pqcota-observation-return/v2\n"+base+"\x00"+fromKey)))
 }
 
 // observationHead — 노드의 가장 최근 관측(seq 최대). 출처 없이 쓴 옛 행이면 키·묶음·조건이 비어 있다.
@@ -217,7 +230,9 @@ type observationHead struct {
 //
 //  1. 가장 최근 관측이 같은 묶음·같은 조건이다 → 그 관측의 키(재사용). 같은 조건의 반복, 먼저 끝난 동시 적재를 뒤따르는 적재.
 //  2. 가장 최근 관측이 같은 묶음인데 조건만 다르다(처리 전환) → 기본 키의 관측이 없으면 기본 키, 있으면(되돌아온 조건)
-//     [ReturnObservationKey]. 그래서 마지막 X가 새 관측이 되고 현재 스냅샷이 X의 판정으로 돌아온다.
+//     [ReturnObservationKeyV2](직전 관측의 키). 그래서 마지막 X가 새 관측이 되고 현재 스냅샷이 X의 판정으로 돌아온다.
+//     v0.27.0은 직전 관측의 번호를 넣은 [ReturnObservationKey]를 썼다. 번호는 복원하면 바뀌므로 v0.28.0부터 키를
+//     넣는다(pqcota#11). 이미 저장된 v1 키는 그대로 두고 다시 계산하지 않는다.
 //  3. 그 밖(관측 없음, 다른 묶음, 출처 없는 옛 행) → 기본 키. 다른 옛 결과를 다시 보내면 그 결과의 관측을 재사용하고
 //     현재 스냅샷은 그대로다(v0.21.0 P7).
 //
@@ -235,7 +250,7 @@ func planObservationKey(head *observationHead, sourcesKey, processingKey string,
 	if err != nil || !had {
 		return base, err
 	}
-	return ReturnObservationKey(base, head.seq), nil
+	return ReturnObservationKeyV2(base, head.observationKey), nil
 }
 
 // NormalizeSources — 받은 결과들을 (hash_rule, hash)로 중복 없이 모으고 정렬한다. 정규화와 관측 키가 이 같은 목록을
@@ -366,11 +381,15 @@ type memLedger struct {
 	sources  map[string]*SourceResult // hash_rule \x00 hash
 	attempts []*LoadAttempt
 	attSeq   int64
+	restores map[int64]*memRestore // 관측 seq → 복원 기록(restore.go)
 }
 
 func (l *memLedger) init() {
 	if l.sources == nil {
 		l.sources = map[string]*SourceResult{}
+	}
+	if l.restores == nil {
+		l.restores = map[int64]*memRestore{}
 	}
 }
 
@@ -494,6 +513,9 @@ func (m *MemStore) Observations(nodeID string) ([]Observation, error) {
 			if a.ObservationSeq == r.Seq {
 				o.Attempts++
 			}
+		}
+		if rs := m.ledger.restores[r.Seq]; rs != nil {
+			o.RestoredAt, o.OriginalSeq = rs.restoredAt, rs.originalSeq
 		}
 		out = append(out, o)
 	}
@@ -628,6 +650,9 @@ func (m *MemStore) pruneLedgerLocked(node string, dead map[string]bool, apply bo
 		}
 	}
 	m.ledger.attempts = atts
+	for seq := range gone {
+		delete(m.ledger.restores, seq)
+	}
 	for k := range m.ledger.sources {
 		if !keep[k] {
 			delete(m.ledger.sources, k)
