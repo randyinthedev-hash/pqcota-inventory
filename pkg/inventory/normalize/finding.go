@@ -85,6 +85,9 @@ func DeriveFindings(res *discoveryv1.CollectionResult, snapshotID, rulesetVersio
 				}
 				axes.Instances = insts
 				axes.ProviderSet, axes.RegistrationMode, f.FipsValidation, f.PqcReadiness = summarizeInstances(insts)
+				// 규칙 판 v5(pqcota#12): JDK와 프로바이더 구조의 요약. 옛 수집기의 입력이면 모두 빈 값이다.
+				axes.JdkVendor, axes.JdkVersion = summarizeJdk(insts)
+				axes.Providers, axes.ProvidersSummary = summarizeProviders(insts)
 			} else {
 				// provider 시그니처 레지스트리 강화(수용 원칙 §2.3 · 프로비저닝 설계 §4.2): FIPS·SLH-DSA 갭.
 				f.FipsValidation, f.PqcReadiness = jcaEnrichment(providerSet, jcaServices(props["pqcota:jca.pqc_services"]))

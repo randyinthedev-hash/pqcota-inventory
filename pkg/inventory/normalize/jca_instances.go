@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 
 	commonv1 "github.com/randyinthedev-hash/pqcota-common/gen/pqcota/common/v1"
 	discoveryv1 "github.com/randyinthedev-hash/pqcota-common/gen/pqcota/discovery/v1"
@@ -37,6 +38,62 @@ type jcaInstanceProp struct {
 		Count uint32 `json:"count"`
 	} `json:"modeCounts"`
 	Count uint32 `json:"count"`
+	// v0.29.0 수집기(pqcota#12). 옛 수집기의 입력에는 없다 — 그때 이 칸들은 빈 값이다.
+	JdkRuntime  *jdkProp       `json:"jdkRuntime"`
+	JdkRelease  *jdkProp       `json:"jdkRelease"`
+	JdkMismatch []string       `json:"jdkMismatch"`
+	Providers   []providerProp `json:"providers"`
+}
+
+type jdkProp struct {
+	Vendor         string `json:"vendor"`
+	VendorVersion  string `json:"vendorVersion"`
+	Version        string `json:"version"`
+	RuntimeVersion string `json:"runtimeVersion"`
+}
+
+func (j *jdkProp) contract() *discoveryv1.JdkIdentity {
+	if j == nil {
+		return nil
+	}
+	return &discoveryv1.JdkIdentity{Vendor: j.Vendor, VendorVersion: j.VendorVersion, Version: j.Version, RuntimeVersion: j.RuntimeVersion}
+}
+
+type providerProp struct {
+	Name          string   `json:"name"`
+	Version       string   `json:"version"`
+	VersionMethod string   `json:"versionMethod"`
+	ClassName     string   `json:"className"`
+	ServicesSeen  bool     `json:"servicesSeen"`
+	PqcServices   []string `json:"pqcServices"`
+}
+
+func versionMethodOf(s string) (discoveryv1.JcaVersionMethod, bool) {
+	switch s {
+	case "":
+		return discoveryv1.JcaVersionMethod_JCA_VERSION_METHOD_UNSPECIFIED, true
+	case "str":
+		return discoveryv1.JcaVersionMethod_JCA_VERSION_METHOD_VERSION_STR, true
+	case "double":
+		return discoveryv1.JcaVersionMethod_JCA_VERSION_METHOD_VERSION_DOUBLE, true
+	}
+	return 0, false
+}
+
+// jdkMismatchOf — 두 출처에 모두 값이 있는데 다른 판 칸("version", "runtime_version"). 수집기와 같은 규칙이다 —
+// 수집기가 보낸 목록이 이것과 다르면 거부한다. 공급자 칸은 비교하지 않는다(같은 JDK에서도 문자열이 다른 배포판이 있다).
+func jdkMismatchOf(rt, rel *jdkProp) []string {
+	if rt == nil || rel == nil {
+		return nil
+	}
+	var out []string
+	if rt.Version != "" && rel.Version != "" && rt.Version != rel.Version {
+		out = append(out, "version")
+	}
+	if rt.RuntimeVersion != "" && rel.RuntimeVersion != "" && rt.RuntimeVersion != rel.RuntimeVersion {
+		out = append(out, "runtime_version")
+	}
+	return out
 }
 
 var fullSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -70,6 +127,22 @@ func parseJcaInstances(raw string) ([]*discoveryv1.JcaInstance, error) {
 		if !p.ChainObserved && len(p.ProviderSet) > 0 {
 			return nil, fmt.Errorf("instance %d: a chain is given although chainObserved is false", i)
 		}
+		if !p.ChainObserved && len(p.Providers) > 0 {
+			return nil, fmt.Errorf("instance %d: providers are given although chainObserved is false", i)
+		}
+		if len(p.Providers) > 0 {
+			if len(p.Providers) != len(p.ProviderSet) {
+				return nil, fmt.Errorf("instance %d: %d providers but providerSet has %d", i, len(p.Providers), len(p.ProviderSet))
+			}
+			for k, pp := range p.Providers {
+				if pp.Name != p.ProviderSet[k] {
+					return nil, fmt.Errorf("instance %d: provider %d is %q but providerSet says %q", i, k, pp.Name, p.ProviderSet[k])
+				}
+			}
+		}
+		if want := jdkMismatchOf(p.JdkRuntime, p.JdkRelease); !sameStrings(want, p.JdkMismatch) {
+			return nil, fmt.Errorf("instance %d: jdkMismatch %q does not match the two JDK sources (%q)", i, p.JdkMismatch, want)
+		}
 		counts := map[commonv1.JcaRegistrationMode]uint32{}
 		var sum uint32
 		for _, m := range p.ModeCounts {
@@ -91,6 +164,22 @@ func parseJcaInstances(raw string) ([]*discoveryv1.JcaInstance, error) {
 			ChainObserved:         p.ChainObserved,
 			ProviderSet:           p.ProviderSet,
 			Count:                 p.Count,
+			JdkRuntime:            p.JdkRuntime.contract(),
+			JdkRelease:            p.JdkRelease.contract(),
+			JdkMismatch:           p.JdkMismatch,
+		}
+		for k, pp := range p.Providers {
+			vm, ok := versionMethodOf(pp.VersionMethod)
+			if !ok {
+				return nil, fmt.Errorf("instance %d: provider %d: unknown versionMethod %q", i, k, pp.VersionMethod)
+			}
+			if !pp.ServicesSeen && len(pp.PqcServices) > 0 {
+				return nil, fmt.Errorf("instance %d: provider %d: PQC services are given although servicesSeen is false", i, k)
+			}
+			svc := append([]string(nil), pp.PqcServices...)
+			sort.Strings(svc)
+			inst.Providers = append(inst.Providers, &discoveryv1.JcaProvider{Name: pp.Name, Version: pp.Version, VersionMethod: vm,
+				ClassName: pp.ClassName, ServicesSeen: pp.ServicesSeen, PqcServices: svc})
 		}
 		var modes []commonv1.JcaRegistrationMode
 		for m, c := range counts {
@@ -156,6 +245,155 @@ func summarizeInstances(insts []*discoveryv1.JcaInstance) (chain []string, mode 
 		readiness = insts[0].GetPqcReadiness()
 	}
 	return chain, mode, fips, readiness
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// ── JDK·프로바이더 요약(pqcota#12, 규칙 판 v5) ──────────────────────────────────────────
+//
+// 계획 2026-12-20-jca-versions §3.3. finding 한 장의 값은 **모든 변형에서 확인했고 같을 때만** 그 값이다. 그 밖에는
+// 알려진 값을 적지 않고 사유를 적는다. 사유 셋은 따로 센다 — 변형끼리 값이 다른 것, 한 변형 안에서 두 출처가 다른 것,
+// 그 값을 모르는 변형이 있는 것. 하나로 접으면 「일부만 안다」가 「모두 같다」로, 「출처가 다르다」가 「변형이 여럿이다」로
+// 읽힌다.
+
+type summaryState int
+
+const (
+	stateUnknown  summaryState = iota // 그 값을 모른다(출처가 없거나 칸이 비었다)
+	stateDisagree                     // 한 변형 안에서 두 출처의 판이 다르다
+	stateValue                        // 값 하나
+)
+
+type variantValue struct {
+	state summaryState
+	value string
+}
+
+// summarize — 변형마다의 상태로 finding 한 장의 값. single이 참이면 모든 변형에서 값을 확인했고 같다(value가 그 값).
+// 거짓이면 value는 사유다. 모든 변형이 모르면 사유도 빈 값이다(옛 수집기의 입력과 같다).
+func summarize(vs []variantValue) (value string, single bool) {
+	n := len(vs)
+	unknown, disagree := 0, 0
+	values := map[string]bool{}
+	var one string
+	for _, v := range vs {
+		switch v.state {
+		case stateUnknown:
+			unknown++
+		case stateDisagree:
+			disagree++
+		default:
+			values[v.value] = true
+			one = v.value
+		}
+	}
+	if unknown == n {
+		return "", false
+	}
+	if unknown == 0 && disagree == 0 && len(values) == 1 {
+		return one, true
+	}
+	var parts []string
+	if len(values) >= 2 {
+		parts = append(parts, variesValue(n))
+	}
+	if disagree > 0 {
+		parts = append(parts, fmt.Sprintf("sources disagree in %d of %d variants", disagree, n))
+	}
+	if unknown > 0 {
+		parts = append(parts, fmt.Sprintf("not observed in %d of %d variants", unknown, n))
+	}
+	return strings.Join(parts, "; "), false
+}
+
+// vendorOf — 변형의 공급자. 두 출처를 비교하지 않는다(J0: Temurin 8은 같은 JDK에서 "Temurin"과 "Eclipse Adoptium").
+// 둘이 다르면 둘 다 보이는 값 하나로 적는다. 실행 중 JVM 쪽을 먼저 쓴다.
+func vendorOf(in *discoveryv1.JcaInstance) variantValue {
+	rt, rel := in.GetJdkRuntime().GetVendor(), in.GetJdkRelease().GetVendor()
+	switch {
+	case rt == "" && rel == "":
+		return variantValue{state: stateUnknown}
+	case rt == "":
+		return variantValue{stateValue, rel}
+	case rel == "" || rel == rt:
+		return variantValue{stateValue, rt}
+	}
+	return variantValue{stateValue, rt + " (release file: " + rel + ")"}
+}
+
+// versionOf — 변형의 판. 두 출처의 판 칸 가운데 하나라도 다르면(jdk_mismatch) 출처 불일치다 — 어느 쪽이 맞는지 고르지 않는다.
+func versionOf(in *discoveryv1.JcaInstance) variantValue {
+	if len(in.GetJdkMismatch()) > 0 {
+		return variantValue{state: stateDisagree}
+	}
+	v := in.GetJdkRuntime().GetVersion()
+	if v == "" {
+		v = in.GetJdkRelease().GetVersion()
+	}
+	if v == "" {
+		return variantValue{state: stateUnknown}
+	}
+	return variantValue{stateValue, v}
+}
+
+// summarizeJdk — finding의 jdk_vendor·jdk_version.
+func summarizeJdk(insts []*discoveryv1.JcaInstance) (vendor, version string) {
+	var vs, ws []variantValue
+	for _, in := range insts {
+		vs = append(vs, vendorOf(in))
+		ws = append(ws, versionOf(in))
+	}
+	vendor, _ = summarize(vs)
+	version, _ = summarize(ws)
+	return vendor, version
+}
+
+// summarizeProviders — finding의 providers와 providers_summary. 모든 변형의 프로바이더 구조를 알고 그것이 하나뿐일
+// 때만 그 체인이다. 구조는 여섯 칸 전부(순서 포함)로 견준다 — 변형 키와 같은 기준이다. 구조를 모르는 변형은 체인을
+// 보지 못했거나, 체인은 봤지만 구조를 싣지 않은 옛 수집기의 입력이다.
+func summarizeProviders(insts []*discoveryv1.JcaInstance) ([]*discoveryv1.JcaProvider, string) {
+	var vs []variantValue
+	var first []*discoveryv1.JcaProvider
+	for _, in := range insts {
+		known := in.GetChainObserved() && (len(in.GetProviders()) > 0 || len(in.GetProviderSet()) == 0)
+		if !known {
+			vs = append(vs, variantValue{state: stateUnknown})
+			continue
+		}
+		if first == nil {
+			first = in.GetProviders()
+		}
+		vs = append(vs, variantValue{stateValue, providersKey(in.GetProviders())})
+	}
+	reason, single := summarize(vs)
+	if single {
+		return first, ""
+	}
+	return nil, reason
+}
+
+func providersKey(ps []*discoveryv1.JcaProvider) string {
+	type p struct {
+		Name, Version, Method, Class string
+		Seen                         bool
+		Svc                          []string
+	}
+	out := make([]p, 0, len(ps))
+	for _, x := range ps {
+		out = append(out, p{x.GetName(), x.GetVersion(), x.GetVersionMethod().String(), x.GetClassName(), x.GetServicesSeen(), x.GetPqcServices()})
+	}
+	b, _ := json.Marshal(out)
+	return string(b)
 }
 
 func registrationModeOf(s string) (commonv1.JcaRegistrationMode, bool) {
