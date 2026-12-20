@@ -76,6 +76,14 @@ type RestoreInput struct {
 	// Snapshot — 관측이 가리킨 스냅샷(ID, CreatedAt, 내용). ContentHashV1은 그 내용 지문([ContentHashV1])이다.
 	Snapshot      *Snapshot
 	ContentHashV1 string
+	// ContentHashV2 — 원래 저장소가 그 스냅샷에 저장한 v2 지문(content_hash_v2). v0.29.0 전에 쓴 행이면 ""다.
+	// 값이 있으면 [ContentHashV2](Snapshot)와 같아야 한다. 복원은 이 값을 그대로 쓴다(""이면 비운다).
+	//
+	// 같은 내용의 스냅샷이 이미 있는지를 이 값으로 가른다. 원래 저장소는 v0.29.0부터 v2로 접었고 그 전에는 v1으로
+	// 접었다. 그래서 값이 있으면 v2가 같은 스냅샷, ""이면 v1이 같은 스냅샷이 이미 있을 때 거절한다. v1만 같고 v2가
+	// 다른 스냅샷 둘은 원래 이력에 따로 있을 수 있고, 따로 복원된다. 업그레이드 뒤 첫 적재가 만든 같은 내용의
+	// 스냅샷(앞 행은 v2가 비었다)도 그렇다.
+	ContentHashV2 string
 
 	Attempts []RestoreAttempt
 
@@ -113,6 +121,13 @@ type RestoreRef struct {
 type ObservationRestorer interface {
 	RestoreObservation(in RestoreInput) (RestoreRef, error)
 	RestoreState(nodeID string) (RestoreState, error)
+}
+
+// SnapshotFingerprints — 보존본 쪽에서 스냅샷에 **저장된** 지문을 읽는다(v0.29.0). 복원 입력의
+// [RestoreInput.ContentHashV2]는 내용으로 다시 계산한 값이 아니라 이 값이다 — v0.29.0 전에 쓴 행은 v2가 비었고,
+// 그 빈칸이 원래 저장소가 그 행을 무엇으로 접었는지를 말한다. 두 저장소가 구현한다.
+type SnapshotFingerprints interface {
+	StoredFingerprints(id string) (v1, v2 string, ok bool, err error)
 }
 
 func micro(t time.Time) time.Time { return t.UTC().Truncate(time.Microsecond) }
@@ -166,6 +181,11 @@ func checkRestoreInput(in RestoreInput) error {
 	}
 	if got := ContentHashV1(in.Snapshot); got != in.ContentHashV1 {
 		return refuse("snapshot %s: content fingerprint is %s, the record says %s", in.Snapshot.ID, got, in.ContentHashV1)
+	}
+	if in.ContentHashV2 != "" {
+		if got := ContentHashV2(in.Snapshot); got != in.ContentHashV2 {
+			return refuse("snapshot %s: v2 content fingerprint is %s, the record says %s", in.Snapshot.ID, got, in.ContentHashV2)
+		}
 	}
 	recv := make([]ReceivedSource, len(in.Sources))
 	for i, s := range in.Sources {
@@ -436,7 +456,7 @@ func (m *MemStore) RestoreObservation(in RestoreInput) (RestoreRef, error) {
 		cp.Seq, cp.Created = m.seq, true
 		m.hash[cp.ID] = ContentHash(&cp)
 		m.hashV1[cp.ID] = in.ContentHashV1
-		m.hashV2[cp.ID] = ContentHashV2(&cp)
+		m.hashV2[cp.ID] = in.ContentHashV2
 		m.byNode[node] = append(m.byNode[node], &cp)
 	}
 	m.observeLocked(node, in.Snapshot.ID, in.LoadedAt)
@@ -473,13 +493,18 @@ func (m *MemStore) existingLocked(in RestoreInput) (*Snapshot, error) {
 			if s.ID != in.Snapshot.ID {
 				continue
 			}
-			if n != in.NodeID || m.hashV1[s.ID] != in.ContentHashV1 || s.RulesetVersion != in.RulesetVersion || !micro(s.CreatedAt).Equal(in.Snapshot.CreatedAt) {
+			if n != in.NodeID || m.hashV1[s.ID] != in.ContentHashV1 || m.hashV2[s.ID] != in.ContentHashV2 || s.RulesetVersion != in.RulesetVersion || !micro(s.CreatedAt).Equal(in.Snapshot.CreatedAt) {
 				return nil, refuse("snapshot %s is already stored with other content, node or creation time", s.ID)
 			}
 			return s, nil
 		}
 	}
-	if prev := m.sameContentV1Locked(in.Snapshot); prev != nil {
+	// 원래 저장소가 접었을 스냅샷([RestoreInput.ContentHashV2]).
+	prev := m.sameContentV1Locked(in.Snapshot)
+	if in.ContentHashV2 != "" {
+		prev = m.sameHashLocked(in.Snapshot, m.hashV2, in.ContentHashV2)
+	}
+	if prev != nil {
 		return nil, refuse("node %s already has snapshot %s with the same content; the record says %s", in.NodeID, prev.ID, in.Snapshot.ID)
 	}
 	return nil, nil

@@ -26,6 +26,7 @@ type restoreStore interface {
 	ByID(id string) (*history.Snapshot, error)
 	Latest(node string) (*history.Snapshot, error)
 	Snapshots(node string) ([]*history.Snapshot, error)
+	history.SnapshotFingerprints
 }
 
 // restoreResult — 노드 node의 결과(이름 하나). 해시는 실제 규칙으로 계산한다 — 복원이 대조한다.
@@ -107,9 +108,13 @@ func exportNode(t *testing.T, st restoreStore, node string) []history.RestoreInp
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, v2, ok, err := st.StoredFingerprints(o.SnapshotID)
+		if err != nil || !ok {
+			t.Fatalf("fingerprints of %s: %v %v", o.SnapshotID, ok, err)
+		}
 		in := history.RestoreInput{NodeID: node, RulesetVersion: o.RulesetVersion, ObservationKey: o.ObservationKey,
 			ProcessingKey: o.ProcessingKey, SourcesKey: skey, OriginalSeq: o.Seq, LoadedAt: o.LoadedAt,
-			Sources: full, Snapshot: snap, ContentHashV1: history.ContentHashV1(snap)}
+			Sources: full, Snapshot: snap, ContentHashV1: history.ContentHashV1(snap), ContentHashV2: v2}
 		if o.ReprocessOf != 0 {
 			in.ReprocessOfKey = keyOf[o.ReprocessOf]
 		}

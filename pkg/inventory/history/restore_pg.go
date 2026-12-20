@@ -224,7 +224,7 @@ func (p *PgStore) restoreTx(ctx context.Context, tx pgx.Tx, in RestoreInput) (Re
 			return RestoreRef{}, err
 		}
 		at := s.CreatedAt
-		if err := p.insertSnapshotTx(ctx, tx, &s, fj, cj, ej, ContentHash(&s), in.ContentHashV1, &at); err != nil {
+		if err := p.insertSnapshotTx(ctx, tx, &s, fj, cj, ej, ContentHash(&s), in.ContentHashV1, in.ContentHashV2, &at); err != nil {
 			return RestoreRef{}, err
 		}
 	}
@@ -273,22 +273,27 @@ func (p *PgStore) existingTx(ctx context.Context, tx pgx.Tx, in RestoreInput) (b
 			return false, refuse("source result %s:%s is already stored with other content or times", s.HashRule, s.Hash)
 		}
 	}
-	var node, ruleset, hashV1 string
+	var node, ruleset, hashV1, hashV2 string
 	var created time.Time
-	err := tx.QueryRow(ctx, `SELECT node_id, ruleset_ver, coalesce(content_hash_v1,''), created_at FROM pqcota_snapshots
-		WHERE org=$1 AND id=$2 ORDER BY seq LIMIT 1`, p.org, in.Snapshot.ID).Scan(&node, &ruleset, &hashV1, &created)
+	err := tx.QueryRow(ctx, `SELECT node_id, ruleset_ver, coalesce(content_hash_v1,''), coalesce(content_hash_v2,''), created_at FROM pqcota_snapshots
+		WHERE org=$1 AND id=$2 ORDER BY seq LIMIT 1`, p.org, in.Snapshot.ID).Scan(&node, &ruleset, &hashV1, &hashV2, &created)
 	switch {
 	case err == nil:
-		if node != in.NodeID || hashV1 != in.ContentHashV1 || ruleset != in.RulesetVersion || !micro(created).Equal(in.Snapshot.CreatedAt) {
+		if node != in.NodeID || hashV1 != in.ContentHashV1 || hashV2 != in.ContentHashV2 || ruleset != in.RulesetVersion || !micro(created).Equal(in.Snapshot.CreatedAt) {
 			return false, refuse("snapshot %s is already stored with other content, node or creation time", in.Snapshot.ID)
 		}
 		return true, nil
 	case !errors.Is(err, pgx.ErrNoRows):
 		return false, err
 	}
+	// 원래 저장소가 접었을 스냅샷이 이미 있으면 거절한다. 접는 기준은 그 행을 쓴 판의 것이다([RestoreInput.ContentHashV2]).
+	col, digest := "content_hash_v1", in.ContentHashV1
+	if in.ContentHashV2 != "" {
+		col, digest = "content_hash_v2", in.ContentHashV2
+	}
 	var prev string
-	err = tx.QueryRow(ctx, `SELECT id FROM pqcota_snapshots WHERE org=$1 AND node_id=$2 AND ruleset_ver=$3 AND content_hash_v1=$4
-		ORDER BY seq DESC LIMIT 1`, p.org, in.NodeID, in.RulesetVersion, in.ContentHashV1).Scan(&prev)
+	err = tx.QueryRow(ctx, `SELECT id FROM pqcota_snapshots WHERE org=$1 AND node_id=$2 AND ruleset_ver=$3 AND `+col+`=$4
+		ORDER BY seq DESC LIMIT 1`, p.org, in.NodeID, in.RulesetVersion, digest).Scan(&prev)
 	switch {
 	case err == nil:
 		return false, refuse("node %s already has snapshot %s with the same content; the record says %s", in.NodeID, prev, in.Snapshot.ID)

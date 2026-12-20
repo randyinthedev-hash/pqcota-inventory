@@ -89,6 +89,10 @@ type SnapshotLookup interface {
 // v0.29.0 이후에 쓴 스냅샷만 찾힌다. 그 전 행에는 v2가 없다(소급하지 않는다).
 type SnapshotLookupV2 interface {
 	ByContentHashV2(node, ruleset, digest string) (*Snapshot, error)
+	// SnapshotsByContentHashV1 — v1 지문이 같은 스냅샷 **전부**, 최근 것부터. v1은 v2가 가르는 내용을 가르지
+	// 못할 수 있어(새 JCA 칸, 구분자가 든 값) 한 v1 값이 내용이 다른 스냅샷 둘을 가리킬 수 있다. 그런 참조를
+	// 가장 최근 것 하나로 풀면 다른 상태를 근거로 삼게 된다. 그래서 고르지 않고 전부 돌려주어 호출자가 가린다.
+	SnapshotsByContentHashV1(node, ruleset, digest string) ([]*Snapshot, error)
 }
 
 // MemStore — 인메모리 append-only 구현(테스트·단일 실행용). 영속화는 PgStore.
@@ -261,6 +265,37 @@ func (m *MemStore) ByContentHashV1(node, ruleset, digest string) (*Snapshot, err
 		}
 	}
 	return nil, nil
+}
+
+// StoredFingerprints — 스냅샷 id에 저장된 v1·v2 지문. v2는 v0.29.0 전에 쓴 행이면 ""다(복원 입력의
+// [RestoreInput.ContentHashV2]가 이 값이다). 그런 스냅샷이 없으면 ok가 거짓이다.
+func (m *MemStore) StoredFingerprints(id string) (v1, v2 string, ok bool, err error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, snaps := range m.byNode {
+		for _, s := range snaps {
+			if s.ID == id {
+				return m.hashV1[id], m.hashV2[id], true, nil
+			}
+		}
+	}
+	return "", "", false, nil
+}
+
+func (m *MemStore) SnapshotsByContentHashV1(node, ruleset, digest string) ([]*Snapshot, error) {
+	if digest == "" {
+		return nil, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	snaps := m.byNode[node]
+	var out []*Snapshot
+	for i := len(snaps) - 1; i >= 0; i-- {
+		if s := snaps[i]; s.RulesetVersion == ruleset && m.hashV1[s.ID] == digest {
+			out = append(out, s)
+		}
+	}
+	return out, nil
 }
 
 func (m *MemStore) ByContentHashV2(node, ruleset, digest string) (*Snapshot, error) {
