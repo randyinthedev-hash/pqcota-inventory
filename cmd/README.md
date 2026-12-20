@@ -4,7 +4,7 @@ English · [한국어](README.ko.md)
 
 The CLIs (Go binaries) of the inventory stage. They **load into the center** what the collectors observed, and **read back**, read-only, what has accumulated. They are sorted into five categories.
 
-**Every command prints its version with `--version` (or `-version`) given alone**, for example `pqcota-ingest v0.28.0 (go1.26.12 linux/amd64)`, and does nothing else. A build that is not a release says `not a release build`. The source commit is in the release manifest, not in this line. Given together with other arguments, `--version` is read like any other argument.
+**Every command prints its version with `--version` (or `-version`) given alone**, for example `pqcota-ingest v0.29.0 (go1.26.12 linux/amd64)`, and does nothing else. A build that is not a release says `not a release build`. The source commit is in the release manifest, not in this line. Given together with other arguments, `--version` is read like any other argument.
 
 ## Setting up the database
 
@@ -20,6 +20,7 @@ PQCOTA_DSN='postgres://pqcota_schema@db.example:5432/pqcota' pqcota-records -ini
 - If the connection is lost while the change is being committed, it cannot tell whether the change was made. It says so and exits with status 1. Restore the connection and run it again; running it again is safe.
 - Running it again leaves existing tables and data as they are and adds what a newer version needs.
 - **Run it again after upgrading to v0.28.0.** That version adds two tables for history restore (`pqcota_observation_restores`, `pqcota_restore_closures`); until they exist, the query and writing commands stop and ask for `-init-schema`. From v0.28.0, `pqcota-inventory -init-schema` covers 17 tables in all; on an empty database it reports `schema ready: 17 created, 0 already present`.
+- **Run it again after upgrading to v0.29.0.** That version adds a column to the snapshot table (`content_hash_v2`, the version-2 content fingerprint); until it exists, the query commands stop and ask for `-init-schema`. The number of tables stays 17.
 - It does not read `PQCOTA_AUTO_DDL`. Without `PQCOTA_DSN`, or together with a query option or an argument, it refuses with status 2 and does not connect.
 
 **The query commands never create tables** (`pqcota-inventory`, `pqcota-source-evidence`, `pqcota-records`). If a table or a column is missing, they stop and ask you to run `-init-schema`. If the account lacks a privilege, they name it and do not suggest initializing.

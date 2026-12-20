@@ -4,7 +4,7 @@
 
 인벤토리 단계의 CLI(Go 바이너리)입니다. 수집기가 관측한 것을 **중앙으로 적재하고**, 쌓인 것을 읽기 전용으로 **다시 읽습니다.** 다섯 범주로 나뉩니다.
 
-**모든 명령은 `--version`(또는 `-version`) 하나만 주면 판을 한 줄로 냅니다.** 예를 들면 `pqcota-ingest v0.28.0 (go1.26.12 linux/amd64)`이고, 다른 일은 하지 않습니다. 릴리스가 아닌 빌드는 `not a release build`라고 적습니다. 소스 커밋은 이 줄이 아니라 릴리스 manifest에 있습니다. 다른 인자와 함께 주면 `--version`도 여느 인자처럼 읽힙니다.
+**모든 명령은 `--version`(또는 `-version`) 하나만 주면 판을 한 줄로 냅니다.** 예를 들면 `pqcota-ingest v0.29.0 (go1.26.12 linux/amd64)`이고, 다른 일은 하지 않습니다. 릴리스가 아닌 빌드는 `not a release build`라고 적습니다. 소스 커밋은 이 줄이 아니라 릴리스 manifest에 있습니다. 다른 인자와 함께 주면 `--version`도 여느 인자처럼 읽힙니다.
 
 ## 데이터베이스 준비
 
@@ -20,6 +20,7 @@ PQCOTA_DSN='postgres://pqcota_schema@db.example:5432/pqcota' pqcota-records -ini
 - 변경을 커밋하는 도중 연결이 끊기면 변경이 반영됐는지 알 수 없습니다. 그렇게 알리고 종료 상태 1로 끝납니다. 연결을 복구한 뒤 다시 실행합니다. 다시 실행해도 문제없습니다.
 - 다시 실행하면 있던 테이블과 데이터는 그대로 두고, 새 판에 필요한 것만 더합니다.
 - **v0.28.0으로 올린 뒤에는 다시 실행합니다.** 이 판은 이력 복원용 테이블 둘(`pqcota_observation_restores`, `pqcota_restore_closures`)을 더합니다. 테이블이 생기기 전에는 조회 명령과 쓰는 명령이 멈추고 `-init-schema`를 실행하라고 안내합니다. v0.28.0부터 `pqcota-inventory -init-schema`가 다루는 테이블은 모두 17개입니다. 빈 데이터베이스에서는 `schema ready: 17 created, 0 already present`라고 알립니다.
+- **v0.29.0으로 올린 뒤에도 다시 실행합니다.** 이 판은 스냅샷 테이블에 열 하나(`content_hash_v2`, 2판 내용 지문)를 더합니다. 열이 생기기 전에는 조회 명령이 멈추고 `-init-schema`를 실행하라고 안내합니다. 테이블 수는 17개 그대로입니다.
 - `PQCOTA_AUTO_DDL`은 보지 않습니다. `PQCOTA_DSN` 없이 실행하거나 조회 옵션·인자와 함께 쓰면, 접속하지 않고 종료 상태 2로 거부합니다.
 
 **조회 명령은 테이블을 만들지 않습니다**(`pqcota-inventory`, `pqcota-source-evidence`, `pqcota-records`). 테이블이나 열이 없으면 멈추고 `-init-schema`를 실행하라고 안내합니다. 계정에 권한이 없으면 어느 권한인지 알려 주고, 초기화를 권하지 않습니다.
